@@ -54,6 +54,17 @@ mt.deleteIpBinding = async (routerId, id) => {
   bindings = bindings.filter(b => b['.id'] !== id);
 };
 mt.getActiveConnections = async () => live;
+// Identity decisions (check-session, restore, kick) read ONLY the active
+// table. Mirror production's mapping from the router rows so `.id` and `mac`
+// arrive in the shape those callers expect.
+mt.getActiveSessions = async () => (live || []).map(c => ({
+  id: String(c['.id'] || c.id || ''),
+  mac: String(c.mac || c['mac-address'] || '').replace(/-/g, ':').toLowerCase(),
+  user: String(c.user || ''),
+  address: String(c.address || ''),
+  server: String(c.server || ''),
+  'session-time-left': c['session-time-left'],
+}));
 mt.getHotspotHosts = async () => hosts;
 mt.removeActiveConnection = async (routerId, id) => { kicks.push(id); live = live.filter(c => c['.id'] !== id); };
 mt.removeHotspotHost = async (routerId, id) => { hostKicks.push(id); hosts = hosts.filter(c => c['.id'] !== id); };
@@ -578,7 +589,7 @@ test('authenticated HTTP CRUD routes validate bodies and enforce router scope', 
   }
 });
 
-test('dashboard renders CRUD controls, escaped hostnames, access filters and offline credit', () => {
+test('dashboard lists one clickable row per device and keeps the actions on the device screen', () => {
   const fs = require('node:fs');
   const vm = require('node:vm');
   const app = vm.runInNewContext(fs.readFileSync(require.resolve('../public/js/app.js'), 'utf8') + '\nApp;', {
@@ -588,15 +599,39 @@ test('dashboard renders CRUD controls, escaped hostnames, access filters and off
   });
   const mapped = app.mapActiveDevices([{ id: 1, 'mac-address': mac, 'host-name': '<img src=x onerror="bad()">',
     'access-mode': 'blocked', 'paid-seconds-left': 600, 'is-active': false }]);
+
+  // The list is a drill-in now: no per-row buttons, the row itself opens.
   const html = app.renderRadiusDeviceRows(mapped);
-  for (const action of ['edit', 'time', 'normal', 'bypassed', 'remove']) assert.ok(html.includes(`data-action="${action}"`));
+  assert.ok(html.includes('device-name-link'));
+  assert.ok(html.includes('data-device-key='));
+  assert.ok(!html.includes('data-action='));
   assert.ok(!html.includes('<img'));
   assert.ok(html.includes('&lt;img'));
   assert.ok(html.includes('10:00'));
+
+  const detail = app.renderRadiusDeviceDetail({
+    device: { ...mapped[0], key: 'd1', state: 'offline', 'left-behind-macs': ['50:7b:9d:3c:0a:d2'] },
+    activeRow: null,
+    sessions: [{ id: 7, sessionId: '#7', tokenShort: 'aaaaaaaa', mac: mac.toLowerCase(), previousMac: '', username: 'demo',
+      status: 'offline', isOnline: false, remainingSeconds: 600, firstSeen: '', lastSeen: '', leftBehind: false }],
+    macHistory: [{ oldMac: '50:7b:9d:3c:0a:d2', newMac: mac.toLowerCase(), reason: 'roam', server: 'hotspot1', createdAt: '' }],
+    account: null,
+    radiusSessions: [],
+    graceSec: 90,
+  });
+  for (const action of ['edit', 'time', 'normal', 'bypassed', 'remove']) {
+    assert.ok(detail.includes(`data-action="${action}"`), `the device screen carries the ${action} control`);
+  }
+  assert.ok(detail.includes('data-session-action="remove"'));
+  assert.ok(detail.includes('Sessions on this device'));
+  assert.ok(detail.includes('MAC history'));
+
   app._radiusDeviceFilter = 'blocked';
   assert.equal(app.filterRadiusDevices(mapped).length, 1);
   app._radiusDeviceFilter = 'bypassed';
   assert.equal(app.filterRadiusDevices(mapped).length, 0);
+  app._radiusDeviceFilter = 'offline';
+  assert.equal(app.filterRadiusDevices(mapped).length, 1);
   assert.match(app.radiusDeviceTimeCell({ 'access-mode': 'bypassed' }), /Unlimited/);
 });
 

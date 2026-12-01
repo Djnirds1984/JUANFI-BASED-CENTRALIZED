@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { getDb } from '../database';
-import { mikroTikService } from './mikrotik';
+import { mikroTikService, ActiveSession } from './mikrotik';
 import { isAutoPauseOfflineEnabled } from './sessionSettings';
 import { config } from '../config';
 
@@ -313,36 +313,67 @@ export async function restoreSession(params: {
   const dbChk = getDb();
   const nameKey = String(session.username).replace(/[^0-9a-fA-F]/g, '').toUpperCase();
   const acctChk = dbChk.prepare(
-    `SELECT paused FROM hotspot_users
+    `SELECT id, paused, paused_auto FROM hotspot_users
      WHERE router_id = ?
        AND (LOWER(username) = LOWER(?)
             OR (? <> '' AND UPPER(REPLACE(REPLACE(username, ':', ''), '-', '')) = ?))
      ORDER BY id DESC LIMIT 1`
   ).get(session.router_id, session.username, nameKey.length === 12 ? nameKey : '', nameKey) as any;
-  const paused = !!acctChk && Number(acctChk.paused) === 1;
+  let paused = !!acctChk && Number(acctChk.paused) === 1;
+
+  // Auto-pause is a safety net, not a decision the customer made: the sync
+  // froze the account because the phone briefly dropped off the router. The
+  // device has just presented this token, so it is back — unfreeze it and
+  // continue as a normal restore. Leaving it paused put a RESUME panel in
+  // front of a customer who never asked to pause ("my time is gone"), and each
+  // of those was a manual tap before any internet came back.
+  if (paused && acctChk && Number(acctChk.paused_auto) === 1 && remaining > 0) {
+    const expiryAt = new Date(Date.now() + remaining * 1000).toISOString().replace('T', ' ').slice(0, 19);
+    dbChk.prepare(
+      `UPDATE hotspot_users SET disabled = 0, paused = 0, paused_auto = 0, expiry_at = ?,
+         updated_at = datetime('now') WHERE id = ?`
+    ).run(expiryAt, acctChk.id);
+    dbChk.prepare(
+      `UPDATE device_sessions SET status = 'active', remaining_seconds = ?, last_seen = datetime('now') WHERE id = ?`
+    ).run(remaining, session.id);
+    console.log(`restoreSession: auto-resumed ${session.username} on router ${session.router_id} with ${remaining}s`);
+    paused = false;
+  }
 
   // Same-MAC restore: the session may still be LIVE on the router (the portal
   // reloads while connected). Kicking it here disconnects a working session
   // and the re-login then races the router — the user sees the time vanish
   // seconds after starting. Only a real roam (new MAC) frees the old slot;
-  // when the same MAC is already online, just report the live balance.
-  let liveSameMac = false;
-  if (!rebind && !paused && mikroTikService.isConnected(routerId)) {
+  // when this device is already online, just report the live balance.
+  //
+  // The question is "is THIS device online", i.e. the MAC it is presenting
+  // now. Answering it with the session's stored MAC was the bug behind the
+  // field reports: after a roam the stored MAC is the OLD one, so the phone's
+  // fresh session under its new MAC read as "no session", the next restore
+  // kicked it by username (killing real internet) and the portal tried again.
+  let liveSnapshot: ActiveSession[] | null = null;
+  let liveCurrentMac = false;
+  if (!paused && mikroTikService.isConnected(routerId)) {
     try {
-      const live = await mikroTikService.getActiveConnections(routerId);
+      const live = await mikroTikService.getActiveSessions(routerId);
+      liveSnapshot = Array.isArray(live) ? live : [];
+      const newKey = String(newMac || '').replace(/[^0-9a-f]/g, '');
       const oldKey = String(oldMac || '').replace(/[^0-9a-f]/g, '');
       const nameU = String(session.username).toUpperCase();
-      liveSameMac = (Array.isArray(live) ? live : []).some((c: any) => {
-        const cMac = String(c.mac || c['mac-address'] || '').toLowerCase().replace(/[^0-9a-f]/g, '');
+      liveCurrentMac = liveSnapshot.some((c: ActiveSession) => {
+        const cMac = String(c.mac || '').replace(/[^0-9a-f]/g, '');
         const cUser = String(c.user || '').toUpperCase();
-        return (!!oldKey && cMac === oldKey) || (!!cUser && cUser === nameU);
+        // Without a current MAC (portal did not send one) fall back to the
+        // stored identity, exactly like before.
+        if (newKey) return cMac === newKey;
+        return (!!oldKey && cMac === oldKey) || (!!nameU && cUser === nameU);
       });
     } catch (err) {
       console.error(`restoreSession live check failed for session ${session.id}:`, (err as Error).message);
     }
   }
 
-  if (!paused && !liveSameMac && mikroTikService.isConnected(routerId)) {
+  if (!paused && !liveCurrentMac && mikroTikService.isConnected(routerId)) {
     // Fast roam: run the two independent router jobs CONCURRENTLY instead of
     // sequentially. Kicking the old SSID's live session and re-arming the
     // account for the next login used to cost 4-6 serial round trips; now the
@@ -353,7 +384,15 @@ export async function restoreSession(params: {
     // 1) free the shared-users slot - the old session may still be live on SSID-A
     const kickOld = (async () => {
       try {
-        await mikroTikService.kickActiveSession(routerId, { mac: oldMac, username: session.username });
+        await mikroTikService.kickActiveSession(routerId, {
+          mac: oldMac,
+          username: session.username,
+          // Never the device in hand: it is about to log in again.
+          exceptMac: newMac,
+          // Reuse the snapshot already read above instead of asking the router
+          // for the same table a second time.
+          sessions: liveSnapshot || undefined,
+        });
       } catch (err) {
         console.error(`restoreSession kick failed for session ${session.id}:`, (err as Error).message);
       }
@@ -419,7 +458,7 @@ export async function restoreSession(params: {
   // The same MAC is already live on the router: nothing to restore — a
   // re-login here would only race the working session. The portal shows the
   // balance and lets the live sync keep it fresh.
-  if (liveSameMac) {
+  if (liveCurrentMac) {
     return { restore: false, reason: 'already-online', username: session.username, remaining, rebind, token: session.session_token };
   }
 
@@ -617,7 +656,7 @@ function autoPauseOfflineSession(db: any, session: any, now: string): boolean {
 
   db.transaction(() => {
     db.prepare(
-      "UPDATE hotspot_users SET disabled = 1, paused = 1, expiry_at = NULL, updated_at = datetime('now') WHERE id = ?"
+      "UPDATE hotspot_users SET disabled = 1, paused = 1, paused_auto = 1, expiry_at = NULL, updated_at = datetime('now') WHERE id = ?"
     ).run(acct.id);
     db.prepare(
       "UPDATE device_sessions SET remaining_seconds = ?, status = 'paused', is_online = 0, last_seen = ? WHERE id = ?"
@@ -674,8 +713,16 @@ export function syncSessionsWithDevices(routerId: number, live: any[]): void {
     if (user && !byUser.has(user)) byUser.set(user, conn);
   }
 
+  // Only the rows that can change on this tick: sessions the router says are
+  // online (they may go missing and need the freeze) and rows still marked
+  // active (they can fall to 'expired'). Scanning every historical row - 700+
+  // on the live shop - ran a statement per row every 5s for rows that could
+  // only ever fall through every branch below.
   const sessions = db
-    .prepare('SELECT * FROM device_sessions WHERE router_id = ?')
+    .prepare(
+      `SELECT * FROM device_sessions
+        WHERE router_id = ? AND (is_online = 1 OR status = 'active')`
+    )
     .all(routerId) as any[];
 
   // Track which live connections are already represented by a session row so

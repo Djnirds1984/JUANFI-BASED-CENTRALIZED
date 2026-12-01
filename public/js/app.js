@@ -15,7 +15,7 @@ const App = {
   _portalPreviewTheme: null,
   hotspotTab: 'hosts',
   voucherTab: 'vouchers',
-  radiusTab: 'profiles',
+  radiusTab: 'devices',
   pppTab: 'active',
   systemCurrency: 'PHP',
   _settingsTab: 'general',
@@ -2421,15 +2421,79 @@ const App = {
     }
   },
 
+  /**
+   * Deleting a server also offers to take the objects Hotspot Setup created for
+   * it (address, pool, DHCP server/network/leases, profiles, admin user and the
+   * VLAN interface). The list is read from the router, so nothing is guessed,
+   * and the operator picks which parts go.
+   */
   async deleteHotspotServer(serverId) {
-    if (!confirm('Delete this hotspot server?')) return;
+    let plan = null;
     try {
-      await api.deleteHotspotServer(this.selectedRouterId, serverId);
-      this.toast('Hotspot server deleted', 'success');
-      this.loadHotspotSettingsTab();
+      plan = await api.getHotspotTeardown(this.selectedRouterId, serverId);
     } catch (err) {
-      this.toast(err.message, 'error');
+      plan = null;
     }
+
+    if (!plan) {
+      if (!confirm('Delete this hotspot server?')) return;
+      try {
+        await api.deleteHotspotServer(this.selectedRouterId, serverId);
+        this.toast('Hotspot server deleted', 'success');
+        this.loadHotspotSettingsTab();
+      } catch (err) {
+        this.toast(err.message, 'error');
+      }
+      return;
+    }
+
+    const groups = (plan.groups || []).filter((g) => g.items.length);
+    const rows = groups.map((g) => `
+      <label class="teardown-row${g.removable ? '' : ' teardown-row-blocked'}">
+        <input type="checkbox" class="teardown-check" data-key="${this.escapeAttr(g.key)}" ${g.removable ? 'checked' : 'disabled'}>
+        <span class="teardown-text">
+          <strong>${this.escapeHtml(g.title)}</strong>
+          <span class="teardown-detail">${this.escapeHtml(g.detail || '')}</span>
+          <span class="teardown-items">${g.items.map((item) => this.escapeHtml(item.label)).join(', ')}</span>
+          ${g.removable ? '' : `<span class="teardown-warn">Kept - ${this.escapeHtml(g.blockedReason || 'still in use')}</span>`}
+        </span>
+      </label>
+    `).join('');
+
+    this.openModal(`Delete ${plan.server.name || 'hotspot server'}`, `
+      <p class="teardown-intro">
+        The hotspot server <strong>${this.escapeHtml(plan.server.name || '')}</strong>
+        on <strong>${this.escapeHtml(plan.server.interface || '-')}</strong> will be removed.
+        Tick the objects created during hotspot setup that should go with it.
+      </p>
+      ${rows || '<p class="teardown-empty">No related objects were found for this server.</p>'}
+    `, [
+      { label: 'Cancel', class: 'btn btn-outline', action: () => this.closeModal() },
+      {
+        label: 'Delete',
+        class: 'btn btn-danger',
+        action: async () => {
+          const purge = Array.from(document.querySelectorAll('.teardown-check:checked')).map((el) => el.dataset.key);
+          try {
+            const res = await api.deleteHotspotServer(this.selectedRouterId, serverId, purge);
+            const data = (res && res.data) || {};
+            const failed = (data.failed || []).length;
+            const skipped = (data.skipped || []).length;
+            const removed = Math.max(0, (data.deleted || []).length - 1);
+            this.closeModal();
+            if (failed || skipped) {
+              this.toast(`Server deleted - ${removed} object(s) removed, ${failed} failed, ${skipped} kept`, 'warning');
+            } else {
+              this.toast(`Hotspot server deleted${removed ? ` with ${removed} related object(s)` : ''}`, 'success');
+            }
+            if (failed) console.warn('Hotspot teardown failures', data.failed);
+            this.loadHotspotSettingsTab();
+          } catch (err) {
+            this.toast(err.message, 'error');
+          }
+        },
+      },
+    ]);
   },
 
   async showEditServerModal(serverId) {
@@ -5038,10 +5102,8 @@ const App = {
           </div>
         </div>
         <div class="tabs">
+          <button class="tab ${this.radiusTab === 'devices' ? 'active' : ''}" data-tab="devices">Devices</button>
           <button class="tab ${this.radiusTab === 'profiles' ? 'active' : ''}" data-tab="profiles">Profiles</button>
-          <button class="tab ${this.radiusTab === 'sessions' ? 'active' : ''}" data-tab="sessions">Sessions</button>
-          <button class="tab ${this.radiusTab === 'active' ? 'active' : ''}" data-tab="active">Active</button>
-          <button class="tab ${this.radiusTab === 'offline' ? 'active' : ''}" data-tab="offline">Offline Devices<span id="radius-offline-tab-badge" class="radius-tab-badge" style="display:none">0</span></button>
           <button class="tab ${this.radiusTab === 'logs' ? 'active' : ''}" data-tab="logs">Logs</button>
           <button class="tab ${this.radiusTab === 'session-settings' ? 'active' : ''}" data-tab="session-settings">Session Settings</button>
         </div>
@@ -5093,6 +5155,7 @@ const App = {
     content.querySelectorAll('.tabs .tab').forEach((tab) => {
       tab.addEventListener('click', () => {
         this.radiusTab = tab.dataset.tab;
+        this._radiusDeviceKey = null;
         content.querySelectorAll('.tabs .tab').forEach((t) => t.classList.remove('active'));
         tab.classList.add('active');
         this.loadRadiusTab();
@@ -5100,8 +5163,6 @@ const App = {
     });
 
     this.loadRadiusTab();
-    // The Offline Devices badge is filled even when another tab is opened first.
-    if (this.radiusTab !== 'active' && this.radiusTab !== 'offline') this.refreshRadiusOfflineBadge();
   },
 
   async loadRadiusTab() {
@@ -5110,14 +5171,16 @@ const App = {
     container.innerHTML = 'Loading...';
 
     try {
-      if (this.radiusTab === 'profiles') {
+      if (this.radiusTab === 'devices') {
+        // A selected device turns the tab into that device's screen, the same
+        // way the AirCoins card opens the machine on the SubVendo page.
+        if (this._radiusDeviceKey) {
+          await this.loadRadiusDeviceDetail(container, this._radiusDeviceKey);
+        } else {
+          await this.loadRadiusDevices(container);
+        }
+      } else if (this.radiusTab === 'profiles') {
         await this.loadRadiusProfiles(container);
-      } else if (this.radiusTab === 'sessions') {
-        await this.loadRadiusSessions(container);
-      } else if (this.radiusTab === 'active') {
-        await this.loadRadiusActiveSessions(container);
-      } else if (this.radiusTab === 'offline') {
-        await this.loadRadiusOfflineDevices(container);
       } else if (this.radiusTab === 'logs') {
         await this.loadRadiusLogs(container);
       } else if (this.radiusTab === 'session-settings') {
@@ -5132,6 +5195,7 @@ const App = {
   // tab strip, the pollers and the content always stay in sync.
   openRadiusTab(tab) {
     this.radiusTab = tab;
+    this._radiusDeviceKey = null;
     const container = document.getElementById('radius-tab-content');
     const card = container && container.parentElement;
     if (card) {
@@ -5492,85 +5556,7 @@ const App = {
     }
   },
 
-  async loadRadiusSessions(container) {
-    const sessions = await api.getRadiusSessions(this.selectedRouterId, { limit: 200 });
-
-    const fmtBytes = (bytes) => {
-      if (!bytes || bytes === 0) return '0 B';
-      if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(2)} GB`;
-      if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
-      if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-      return `${bytes} B`;
-    };
-
-    const fmtDuration = (secs) => {
-      if (!secs) return '0s';
-      const h = Math.floor(secs / 3600);
-      const m = Math.floor((secs % 3600) / 60);
-      const s = secs % 60;
-      if (h > 0) return `${h}h ${m}m ${s}s`;
-      if (m > 0) return `${m}m ${s}s`;
-      return `${s}s`;
-    };
-
-    let headerHtml = `
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem">
-        <h4 style="font-size:0.95rem;font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.05em">Session History (${sessions.length})</h4>
-      </div>
-    `;
-
-    if (!sessions || sessions.length === 0) {
-      container.innerHTML = headerHtml + '<div class="empty-state"><p>No session records yet. Sessions appear here when users connect via RADIUS.</p></div>';
-      return;
-    }
-
-    container.innerHTML = headerHtml + `
-      <div class="table-wrapper">
-        <table>
-          <thead>
-            <tr>
-              <th>Username</th>
-              <th>Profile</th>
-              <th>Status</th>
-              <th>Started</th>
-              <th>Duration</th>
-              <th>Download</th>
-              <th>Upload</th>
-              <th>NAS IP</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${sessions.map((s) => `
-              <tr>
-                <td><strong>${this.escapeHtml(s.username)}</strong></td>
-                <td>${this.escapeHtml(s.profile_name || '-')}</td>
-                <td>
-                  <span class="status-badge ${s.status === 'active' ? 'connected' : 'disconnected'}">
-                    ${s.status === 'active' ? 'Active' : 'Stopped'}
-                  </span>
-                  ${s.terminate_cause ? `<br><small style="color:var(--text-muted)">${this.escapeHtml(s.terminate_cause)}</small>` : ''}
-                </td>
-                <td>${s.started_at ? new Date(s.started_at).toLocaleString() : '-'}</td>
-                <td>${fmtDuration(s.session_time)}</td>
-                <td>${fmtBytes(s.input_octets)}</td>
-                <td>${fmtBytes(s.output_octets)}</td>
-                <td>${this.escapeHtml(s.nas_ip || '-')}</td>
-                <td>
-                  <button class="btn btn-sm btn-primary" onclick="App.extendRadiusSession(${s.id}, this)">Add time</button>
-                  <button class="btn btn-sm btn-outline" onclick="App.applyVoucherToSession(${s.id}, this)">Add voucher</button>
-                  ${s.status === 'active' ? `<button class="btn btn-sm btn-danger" onclick="App.terminateRadiusSession(${s.id})">Disconnect</button>` : ''}
-                  <button class="btn btn-sm btn-outline" onclick="App.deleteRadiusSession(${s.id})">Remove</button>
-                </td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      </div>
-    `;
-  },
-
-  // Inline SVG icon set for the RADIUS Active Devices dashboard.
+  // Inline SVG icon set for the RADIUS Devices dashboard.
   radiusIcons: {
     wifi: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>',
     wifiOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="1" y1="1" x2="23" y2="23"/><path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/><path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/><path d="M10.71 5.05A16 16 0 0 1 22.58 9"/><path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>',
@@ -5585,25 +5571,30 @@ const App = {
     trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
   },
 
-  async loadRadiusActiveSessions(container) {
+  // RADIUS > Devices: one row per physical device. The panel folds the MAC
+  // chain of a randomised MAC into the permanent portal token, so a phone never
+  // shows up twice just because it changed MAC.
+  async loadRadiusDevices(container) {
     if (!container) container = document.getElementById('radius-tab-content');
     this.clearRadiusPollers();
     this._radiusDevices = [];
+    this._radiusDeviceCounts = { all: 0, online: 0, roaming: 0, offline: 0, blocked: 0, bypassed: 0 };
     this._radiusDeviceSearch = '';
     this._radiusDeviceFilter = 'all';
     const routerId = this.selectedRouterId;
     const viewId = this._radiusDeviceViewId;
     const isCurrent = () => this._radiusDeviceViewId === viewId && this.selectedRouterId === routerId &&
-      this.currentPage === 'radius' && this.radiusTab === 'active';
+      this.currentPage === 'radius' && this.radiusTab === 'devices' && !this._radiusDeviceKey;
 
     try {
-      const [devices, stats] = await Promise.all([
-        api.getActiveDevices(routerId),
+      const [payload, stats] = await Promise.all([
+        api.getRadiusDevices(routerId),
         api.getRadiusSessionStats(routerId),
       ]);
       if (!isCurrent()) return;
 
-      this._radiusDevices = this.mapActiveDevices(devices);
+      this._radiusDevices = payload.devices || [];
+      this._radiusDeviceCounts = payload.counts || this._radiusDeviceCounts;
       const icons = this.radiusIcons;
 
       container.innerHTML = `
@@ -5611,21 +5602,23 @@ const App = {
         <div class="radius-toolbar">
           <div class="radius-search">
             ${icons.search}
-            <input type="text" id="radius-device-search" class="form-control" placeholder="Search online devices by MAC, IP, hostname or user&hellip;" autocomplete="off">
+            <input type="text" id="radius-device-search" class="form-control" placeholder="Search by MAC, IP, hostname or user&hellip;" autocomplete="off">
           </div>
           <div class="radius-filters" id="radius-device-filters">
             <button class="radius-filter-chip active" data-filter="all">All <span class="radius-filter-count" data-radius-count="all">0</span></button>
+            <button class="radius-filter-chip" data-filter="online">Online <span class="radius-filter-count" data-radius-count="online">0</span></button>
+            <button class="radius-filter-chip" data-filter="roaming">Roaming <span class="radius-filter-count" data-radius-count="roaming">0</span></button>
+            <button class="radius-filter-chip" data-filter="offline">Offline <span class="radius-filter-count" data-radius-count="offline">0</span></button>
             <button class="radius-filter-chip" data-filter="blocked">Blocked <span class="radius-filter-count" data-radius-count="blocked">0</span></button>
             <button class="radius-filter-chip" data-filter="bypassed">Bypassed <span class="radius-filter-count" data-radius-count="bypassed">0</span></button>
           </div>
           <div class="radius-toolbar-actions">
-            <span class="radius-live"><span class="radius-live-dot"></span>Live &middot; 1s</span>
-            <button class="btn btn-outline btn-sm" onclick="App.openRadiusTab('offline')">Offline Devices</button>
+            <span class="radius-live"><span class="radius-live-dot"></span>Live &middot; 2s</span>
             <button class="btn btn-primary btn-sm" onclick="App.showRadiusDeviceModal()">${icons.userPlus} Add Device</button>
             <button class="btn btn-outline btn-sm" onclick="App.showAddRadiusUserModal()">Add User</button>
           </div>
         </div>
-        <div class="radius-offline-note">Only devices connected right now are listed here. Offline devices and ended sessions are in the <a href="#" onclick="App.openRadiusTab('offline');return false;">Offline Devices</a> tab.</div>
+        <div class="radius-offline-note">Click a device name to open its sessions, MAC history and controls. <strong>Roaming</strong> means the device may still be reconnecting - it only counts as offline once it has been gone for the grace window.</div>
         <div class="radius-table-card">
           <div class="table-wrapper">
             <table class="radius-devices-table">
@@ -5640,7 +5633,6 @@ const App = {
                   <th>Throughput</th>
                   <th>Data Usage</th>
                   <th>Last Seen</th>
-                  <th class="th-actions">Actions</th>
                 </tr>
               </thead>
               <tbody id="radius-active-devices-tbody">
@@ -5651,18 +5643,15 @@ const App = {
         </div>
       `;
 
-      this.updateRadiusFilterCounts(this._radiusDevices);
+      this.updateRadiusFilterCounts(this._radiusDevices, this._radiusDeviceCounts);
 
-      // Row actions are delegated through the tbody so quotes inside
-      // usernames or MACs can never break out of an inline handler.
+      // The whole row opens the device screen; the name inside it is a real
+      // button so the same action is reachable from the keyboard.
       const tbody = document.getElementById('radius-active-devices-tbody');
       if (tbody) {
         tbody.addEventListener('click', (e) => {
-          const btn = e.target.closest('button[data-action]');
-          if (!btn) return;
-          const row = btn.closest('tr[data-active-id]');
-          const device = this._radiusDevices.find((d) => String(d.id) === row?.dataset.activeId);
-          if (device) this.handleRadiusDeviceAction(btn.dataset.action, device);
+          const row = e.target.closest('tr[data-device-key]');
+          if (row) this.openRadiusDevice(row.dataset.deviceKey);
         });
       }
 
@@ -5692,18 +5681,19 @@ const App = {
         polling = true;
         const mutationVersion = this._radiusMutationVersion;
         try {
-          const freshDevices = this.mapActiveDevices(await api.getActiveDevices(routerId));
+          const payload = await api.getRadiusDevices(routerId);
           if (!isCurrent() || mutationVersion !== this._radiusMutationVersion) return;
-          this._radiusDevices = freshDevices;
-          this.refreshRadiusActiveDeviceRows(freshDevices);
-          this.updateRadiusFilterCounts(freshDevices);
-          this.updateRadiusKpiValues(freshDevices, null);
+          this._radiusDevices = payload.devices || [];
+          this._radiusDeviceCounts = payload.counts || this._radiusDeviceCounts;
+          this.refreshRadiusDeviceRows(this._radiusDevices);
+          this.updateRadiusFilterCounts(this._radiusDevices, this._radiusDeviceCounts);
+          this.updateRadiusKpiValues(this._radiusDevices, null);
         } catch (err) {
-          console.error('Failed to refresh radius active devices:', err);
+          console.error('Failed to refresh radius devices:', err);
         } finally {
           polling = false;
         }
-      }, 1000);
+      }, 2000);
 
       // Daily aggregates move slowly - a relaxed poll keeps them fresh.
       this._radiusStatsInterval = setInterval(async () => {
@@ -5719,121 +5709,374 @@ const App = {
     }
   },
 
-  // Offline Devices subpage: every known device whose session already ended
-  // (router dropped it, or its paid time ran out). The Active tab never lists
-  // these, so the two lists stay a clean split of the same device table.
-  async loadRadiusOfflineDevices(container) {
+  // A device name opens that device's own screen - the same drill-in the
+  // AirCoins card uses on the SubVendo page. It carries the permanent session
+  // id, so the sessions a randomised MAC leaves behind stay visible instead of
+  // turning into ghosts in the device table.
+  openRadiusDevice(key) {
+    if (!key) return;
+    this._radiusDeviceKey = key;
+    this.loadRadiusTab();
+  },
+
+  closeRadiusDevice() {
+    this._radiusDeviceKey = null;
+    this.loadRadiusTab();
+  },
+
+  async loadRadiusDeviceDetail(container, key) {
     if (!container) container = document.getElementById('radius-tab-content');
     this.clearRadiusPollers();
-    this._radiusDevices = [];
-    this._radiusOfflineSearch = '';
-    this._radiusOfflineFilter = 'all';
     const routerId = this.selectedRouterId;
     const viewId = this._radiusDeviceViewId;
     const isCurrent = () => this._radiusDeviceViewId === viewId && this.selectedRouterId === routerId &&
-      this.currentPage === 'radius' && this.radiusTab === 'offline';
+      this.currentPage === 'radius' && this.radiusTab === 'devices' && this._radiusDeviceKey === key;
 
     try {
-      this._radiusDevices = this.mapActiveDevices(await api.getActiveDevices(routerId));
+      const detail = await api.getRadiusDeviceDetail(routerId, key);
       if (!isCurrent()) return;
-      const icons = this.radiusIcons;
+      this._radiusDeviceDetail = detail;
+      container.innerHTML = this.renderRadiusDeviceDetail(detail);
+      this.bindRadiusDeviceDetailActions(container, detail);
 
-      container.innerHTML = `
-        <div class="radius-toolbar">
-          <div class="radius-search">
-            ${icons.search}
-            <input type="text" id="radius-offline-search" class="form-control" placeholder="Search offline devices by MAC, IP, hostname or user&hellip;" autocomplete="off">
-          </div>
-          <div class="radius-filters" id="radius-offline-filters">
-            <button class="radius-filter-chip active" data-filter="all">All <span class="radius-filter-count" data-radius-offline-count="all">0</span></button>
-            <button class="radius-filter-chip" data-filter="ended">Session ended <span class="radius-filter-count" data-radius-offline-count="ended">0</span></button>
-            <button class="radius-filter-chip" data-filter="blocked">Blocked <span class="radius-filter-count" data-radius-offline-count="blocked">0</span></button>
-            <button class="radius-filter-chip" data-filter="bypassed">Bypassed <span class="radius-filter-count" data-radius-offline-count="bypassed">0</span></button>
-          </div>
-          <div class="radius-toolbar-actions">
-            <span class="radius-live"><span class="radius-live-dot"></span>Live &middot; 3s</span>
-            <button class="btn btn-outline btn-sm" onclick="App.openRadiusTab('active')">Back to Online</button>
-          </div>
-        </div>
-        <div class="radius-table-card">
-          <div class="table-wrapper">
-            <table class="radius-devices-table radius-offline-table">
-              <thead>
-                <tr>
-                  <th>Device</th>
-                  <th>IP Address</th>
-                  <th>User</th>
-                  <th>Status</th>
-                  <th>Uptime</th>
-                  <th>Time Left</th>
-                  <th>Ended</th>
-                  <th>Data Usage</th>
-                  <th>Last Seen</th>
-                  <th class="th-actions">Actions</th>
-                </tr>
-              </thead>
-              <tbody id="radius-offline-devices-tbody">
-                ${this.renderRadiusDeviceRows(this.filterRadiusOfflineDevices(this._radiusDevices), this.radiusOfflineRowOpts())}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      `;
-
-      this.updateRadiusOfflineCounts(this._radiusDevices);
-
-      const tbody = document.getElementById('radius-offline-devices-tbody');
-      if (tbody) {
-        tbody.addEventListener('click', (e) => {
-          const btn = e.target.closest('button[data-action]');
-          if (!btn) return;
-          const row = btn.closest('tr[data-active-id]');
-          if (!row) return;
-          const device = this._radiusDevices.find((d) => String(d.id) === row.dataset.activeId);
-          if (device) this.handleRadiusDeviceAction(btn.dataset.action, device);
-        });
-      }
-
-      const searchInput = document.getElementById('radius-offline-search');
-      if (searchInput) {
-        searchInput.addEventListener('input', (e) => {
-          this._radiusOfflineSearch = e.target.value.trim().toLowerCase();
-          this.rerenderRadiusOfflineDeviceRows();
-        });
-      }
-
-      const filters = document.getElementById('radius-offline-filters');
-      if (filters) {
-        filters.addEventListener('click', (e) => {
-          const chip = e.target.closest('.radius-filter-chip');
-          if (!chip) return;
-          this._radiusOfflineFilter = chip.dataset.filter || 'all';
-          filters.querySelectorAll('.radius-filter-chip').forEach((c) => c.classList.toggle('active', c === chip));
-          this.rerenderRadiusOfflineDeviceRows();
-        });
-      }
-
-      // Ended sessions barely change - a relaxed poll keeps the list moving as
-      // devices drop off without hammering the router.
       let polling = false;
-      this._radiusOfflineInterval = setInterval(async () => {
+      this._radiusActiveInterval = setInterval(async () => {
         if (polling || !isCurrent() || this._radiusMutationBusy) return;
         polling = true;
         const mutationVersion = this._radiusMutationVersion;
         try {
-          const freshDevices = this.mapActiveDevices(await api.getActiveDevices(routerId));
+          const fresh = await api.getRadiusDeviceDetail(routerId, key);
           if (!isCurrent() || mutationVersion !== this._radiusMutationVersion) return;
-          this._radiusDevices = freshDevices;
-          this.refreshRadiusOfflineDeviceRows(freshDevices);
-          this.updateRadiusOfflineCounts(freshDevices);
+          this.refreshRadiusDeviceDetail(fresh);
         } catch (err) {
-          console.error('Failed to refresh radius offline devices:', err);
+          console.error('Failed to refresh radius device:', err);
         } finally {
           polling = false;
         }
-      }, 3000);
+      }, 2000);
     } catch (err) {
       container.innerHTML = `<div class="empty-state"><p>Error: ${err.message}</p></div>`;
+    }
+  },
+
+  radiusStateMeta(state) {
+    if (state === 'online') return { label: 'Online', cls: 'device-status-active' };
+    if (state === 'roaming') return { label: 'Roaming', cls: 'device-status-roaming' };
+    return { label: 'Offline', cls: 'device-status-offline' };
+  },
+
+  // Volatile counters tick in place; anything structural (a session appearing,
+  // the device flipping state, the account changing) rebuilds the screen once.
+  radiusDetailSignature(detail) {
+    const d = (detail && detail.device) || {};
+    return JSON.stringify([
+      d.state, d['access-mode'], d['mac-address'], d.address, d['left-behind-macs'],
+      ((detail && detail.sessions) || []).map((s) => [s.id, s.mac, s.status, s.isOnline, s.leftBehind]),
+      ((detail && detail.macHistory) || []).length,
+      ((detail && detail.radiusSessions) || []).length,
+      detail && detail.account
+        ? [detail.account.username, detail.account.expiryAt, detail.account.paused, detail.account.pausedAuto, detail.account.disabled]
+        : null,
+    ]);
+  },
+
+  refreshRadiusDeviceDetail(detail) {
+    if (!detail) return;
+    const changed = this.radiusDetailSignature(this._radiusDeviceDetail) !== this.radiusDetailSignature(detail);
+    this._radiusDeviceDetail = detail;
+    const container = document.getElementById('radius-tab-content');
+    if (!container) return;
+
+    if (changed) {
+      container.innerHTML = this.renderRadiusDeviceDetail(detail);
+      this.bindRadiusDeviceDetailActions(container, detail);
+      return;
+    }
+
+    const d = detail.device || {};
+    const active = detail.activeRow;
+    const setText = (name, value) => {
+      const el = container.querySelector(`[data-detail="${name}"]`);
+      if (el) el.textContent = value;
+    };
+    setText('address', d.address || '-');
+    setText('uptime', (active && active.uptime) || '-');
+    setText('rx-rate', (active && active.rxRate) || '0 bps');
+    setText('tx-rate', (active && active.txRate) || '0 bps');
+    setText('last-seen', this.formatTimeAgo(d['last-seen']));
+
+    const timeCell = container.querySelector('[data-detail="time-left"]');
+    if (timeCell) timeCell.innerHTML = this.radiusDeviceTimeCell(d);
+    const dataCell = container.querySelector('[data-detail="data-usage"]');
+    if (dataCell) dataCell.innerHTML = this.radiusDetailDataCell(d);
+  },
+
+  radiusDetailDataCell(device) {
+    const bytesIn = parseInt(device['bytes-in'] || '0', 10) || 0;
+    const bytesOut = parseInt(device['bytes-out'] || '0', 10) || 0;
+    return `<span class="radius-muted">&darr;</span> ${this.formatBytes(bytesIn)}<br>
+      <span class="radius-muted">&uarr;</span> ${this.formatBytes(bytesOut)}`;
+  },
+
+  renderRadiusDeviceDetail(detail) {
+    const d = (detail && detail.device) || {};
+    const active = detail && detail.activeRow;
+    const account = detail && detail.account;
+    const accounting = (detail && detail.radiusSessions) || [];
+    const macHistory = (detail && detail.macHistory) || [];
+    const sessions = (detail && detail.sessions) || [];
+    const graceSec = (detail && detail.graceSec) || 90;
+    const state = d.state || (d['is-active'] ? 'online' : 'offline');
+    const meta = this.radiusStateMeta(state);
+    const esc = (v) => this.escapeHtml(String(v == null ? '' : v));
+    const icons = this.radiusIcons;
+    const mac = d['mac-address'] || '';
+    const hostname = (d['host-name'] && d['host-name'] !== '-') ? d['host-name'] : '';
+    const displayName = hostname || mac || 'Unknown device';
+    const initials = this.radiusDeviceInitials(hostname || mac || d.user || '?');
+    const hue = this.radiusDeviceHue(mac || displayName);
+    const accessMode = d['access-mode'] || 'normal';
+    const leftBehindCount = (d['left-behind-macs'] || []).length;
+    const sessionId = d['session-id'];
+
+    const accessPill = accessMode === 'blocked'
+      ? '<span class="device-status radius-access-blocked">Blocked</span>'
+      : accessMode === 'bypassed'
+        ? '<span class="device-status radius-access-bypassed">Bypassed</span>'
+        : '';
+
+    const stat = (label, value, attr = '') => `
+      <div class="radius-detail-stat">
+        <span class="radius-detail-stat-label">${label}</span>
+        <div class="radius-detail-stat-value"${attr}>${value}</div>
+      </div>`;
+
+    return `
+      <div class="radius-detail">
+        <div class="radius-detail-head">
+          <div class="radius-detail-head-main">
+            <button class="btn btn-sm btn-outline" onclick="App.closeRadiusDevice()">&larr; All devices</button>
+            <span class="device-avatar" style="background: hsl(${hue}, 62%, 45%)">${esc(initials)}</span>
+            <div>
+              <div class="radius-detail-name">
+                ${esc(displayName)}
+                <span class="device-status ${meta.cls}" data-detail="state">${meta.label}</span>
+                ${accessPill}
+              </div>
+              <div class="radius-detail-sub">
+                ${mac ? `<span class="radius-mono">${esc(mac)}</span>` : '<span class="radius-muted">MAC unavailable</span>'}
+                ${sessionId ? `<span class="radius-muted">&middot; session #${sessionId}</span>` : ''}
+                ${d['session-token'] ? `<span class="radius-muted">&middot; token ${esc(String(d['session-token']).slice(0, 8))}</span>` : ''}
+                ${leftBehindCount ? `<span class="radius-muted">&middot; ${leftBehindCount} older MAC${leftBehindCount === 1 ? '' : 's'}</span>` : ''}
+              </div>
+            </div>
+          </div>
+          <div class="radius-detail-head-right">
+            <span class="radius-live"><span class="radius-live-dot"></span>Live &middot; 2s</span>
+            <div class="radius-detail-actions" data-radius-detail-actions>
+              <button class="icon-btn" data-action="edit" title="Edit hostname" aria-label="Edit hostname">${icons.edit}</button>
+              <button class="btn btn-sm btn-outline" data-action="time">Add Time</button>
+              <button class="btn btn-sm btn-outline" data-action="${accessMode === 'blocked' ? 'normal' : 'blocked'}">${accessMode === 'blocked' ? 'Unblock' : 'Block'}</button>
+              <button class="btn btn-sm btn-outline" data-action="${accessMode === 'bypassed' ? 'normal' : 'bypassed'}">${accessMode === 'bypassed' ? 'Normal' : 'Bypass'}</button>
+              ${active && active.mikrotikActiveId ? `<button class="icon-btn icon-btn-danger" data-action="disconnect" title="Disconnect device" aria-label="Disconnect device">${icons.power}</button>` : ''}
+              <button class="icon-btn icon-btn-danger" data-action="remove" title="Delete device" aria-label="Delete device">${icons.trash}</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="radius-detail-stats">
+          ${stat('IP Address', esc(d.address || '-'), ' data-detail="address"')}
+          ${stat('Uptime', esc((active && active.uptime) || '-'), ' data-detail="uptime"')}
+          ${stat('Time Left', this.radiusDeviceTimeCell(d), ' data-detail="time-left"')}
+          ${stat('Down / Up', `<span class="radius-muted">&darr;</span> <span data-detail="rx-rate">${esc((active && active.rxRate) || '0 bps')}</span><br><span class="radius-muted">&uarr;</span> <span data-detail="tx-rate">${esc((active && active.txRate) || '0 bps')}</span>`)}
+          ${stat('Data Usage', this.radiusDetailDataCell(d), ' data-detail="data-usage"')}
+          ${stat('Last Seen', this.formatTimeAgo(d['last-seen']), ' data-detail="last-seen"')}
+        </div>
+
+        <div class="radius-detail-section">
+          <div class="radius-detail-section-head">
+            <h4>Sessions on this device</h4>
+            <span class="radius-muted">${sessions.length} session${sessions.length === 1 ? '' : 's'} &middot; a MAC change rebinds the same token, so an abandoned MAC stays listed as left behind</span>
+          </div>
+          <div class="table-wrapper">
+            <table class="radius-devices-table radius-detail-table">
+              <thead>
+                <tr>
+                  <th>Session</th>
+                  <th>MAC</th>
+                  <th>Status</th>
+                  <th>Time Left</th>
+                  <th>First Seen</th>
+                  <th>Last Seen</th>
+                  <th class="th-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody>${this.renderRadiusDetailSessions(detail)}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="radius-detail-section">
+          <div class="radius-detail-section-head">
+            <h4>MAC history (roaming)</h4>
+            <span class="radius-muted">Every MAC this device swapped away from, newest first &middot; grace window ${graceSec}s</span>
+          </div>
+          ${macHistory.length === 0
+            ? '<p class="radius-muted">No MAC change recorded yet - this device has kept the same MAC since its first login.</p>'
+            : `<div class="table-wrapper">
+            <table class="radius-devices-table radius-detail-table">
+              <thead><tr><th>Left</th><th>Joined</th><th>Reason</th><th>Server</th><th>When</th></tr></thead>
+              <tbody>${macHistory.map((h) => `
+                <tr>
+                  <td class="radius-mono">${esc(h.oldMac || '-')}</td>
+                  <td class="radius-mono">${esc(h.newMac || '-')}</td>
+                  <td>${esc(h.reason === 'roam-paused' ? 'roam (paused)' : (h.reason || 'roam'))}</td>
+                  <td class="radius-muted">${esc(h.server || '-')}</td>
+                  <td class="radius-muted" title="${esc(h.createdAt)}">${this.formatTimeAgo(h.createdAt)}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>`}
+        </div>
+
+        <div class="radius-detail-section">
+          <h4>Account</h4>
+          ${!account
+            ? '<p class="radius-muted">No RADIUS account is linked to this device yet. Add Time creates one on the spot.</p>'
+            : `<div class="radius-detail-account">
+            <div>
+              <span class="radius-detail-stat-label">Username</span>
+              <div class="radius-mono">${esc(account.username)}</div>
+            </div>
+            <div>
+              <span class="radius-detail-stat-label">Profile</span>
+              <div>${esc(account.profile || '-')}</div>
+            </div>
+            <div>
+              <span class="radius-detail-stat-label">Expires</span>
+              <div>${account.expiryAt ? esc(account.expiryAt) : 'Never'}</div>
+            </div>
+            <div>
+              <span class="radius-detail-stat-label">Flags</span>
+              <div>
+                ${account.disabled ? '<span class="device-status radius-access-blocked">Disabled</span>' : ''}
+                ${account.paused ? `<span class="device-status device-status-roaming">Paused${account.pausedAuto ? ' (auto)' : ''}</span>` : ''}
+                ${!account.disabled && !account.paused ? '<span class="radius-muted">Active</span>' : ''}
+              </div>
+            </div>
+          </div>`}
+        </div>
+
+        <div class="radius-detail-section">
+          <div class="radius-detail-section-head">
+            <h4>RADIUS accounting</h4>
+            <span class="radius-muted">${accounting.length} record${accounting.length === 1 ? '' : 's'} for this account</span>
+          </div>
+          ${accounting.length === 0
+            ? '<p class="radius-muted">No accounting records for this account yet.</p>'
+            : `<div class="table-wrapper">
+            <table class="radius-devices-table radius-detail-table">
+              <thead><tr><th>Started</th><th>Stopped</th><th>Duration</th><th>Down</th><th>Up</th><th>Cause</th></tr></thead>
+              <tbody>${accounting.map((a) => `
+                <tr>
+                  <td class="radius-muted" title="${esc(a.started_at)}">${this.formatTimeAgo(a.started_at)}</td>
+                  <td class="radius-muted" title="${esc(a.stopped_at || '')}">${a.stopped_at ? this.formatTimeAgo(a.stopped_at) : '<span class="radius-muted">open</span>'}</td>
+                  <td class="radius-mono">${a.session_time ? this.formatCountdown(Number(a.session_time) || 0) : '-'}</td>
+                  <td class="radius-mono">${this.formatBytes(Number(a.input_octets) || 0)}</td>
+                  <td class="radius-mono">${this.formatBytes(Number(a.output_octets) || 0)}</td>
+                  <td class="radius-muted">${esc(a.terminate_cause || '-')}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>`}
+        </div>
+      </div>
+    `;
+  },
+
+  renderRadiusDetailSessions(detail) {
+    const sessions = (detail && detail.sessions) || [];
+    const active = detail && detail.activeRow;
+    const esc = (v) => this.escapeHtml(String(v == null ? '' : v));
+    if (sessions.length === 0) {
+      return `<tr><td colspan="7">
+        <div class="radius-empty-state">
+          <span class="radius-empty-icon">${this.radiusIcons.wifiOff}</span>
+          <h4>No session token yet</h4>
+          <p>This device connected before the portal issued its permanent token, so only the router's own row exists.</p>
+        </div>
+      </td></tr>`;
+    }
+
+    return sessions.map((s) => {
+      const replaced = s.status === 'replaced';
+      const stateLabel = s.isOnline ? 'Online' : (replaced ? 'Replaced' : 'Offline');
+      const stateCls = s.isOnline ? 'device-status-active' : (replaced ? 'device-status-roaming' : 'device-status-offline');
+      const badge = s.leftBehind
+        ? `<span class="radius-left-badge" title="${esc(s.reason || 'roam')}">Left behind</span>`
+        : '';
+      const remaining = (s.remainingSeconds === null || s.remainingSeconds === undefined)
+        ? '<span class="radius-muted">&mdash;</span>'
+        : `<span class="radius-mono">${this.formatCountdown(s.remainingSeconds)}</span>`;
+      const actions = [
+        s.isOnline && active && active.mikrotikActiveId
+          ? `<button class="icon-btn icon-btn-danger" data-session-action="disconnect" title="Disconnect this session" aria-label="Disconnect session">${this.radiusIcons.power}</button>`
+          : '',
+        s.id
+          ? `<button class="icon-btn icon-btn-danger" data-session-action="remove" data-session-id="${esc(s.id)}" title="Delete this session token" aria-label="Delete session token">${this.radiusIcons.trash}</button>`
+          : '',
+      ].join('');
+
+      return `
+        <tr${s.leftBehind ? ' class="radius-row-offline"' : ''}>
+          <td>
+            <div class="radius-session-id">
+              ${s.id ? `<strong>#${esc(s.id)}</strong>` : `<span class="radius-muted">no token</span>`}
+              ${s.tokenShort ? `<span class="radius-muted radius-mono">${esc(s.tokenShort)}</span>` : ''}
+              ${badge}
+            </div>
+          </td>
+          <td>
+            <div class="radius-mono">${esc(s.mac || '-')}</div>
+            ${s.previousMac ? `<div class="radius-muted radius-mono">from ${esc(s.previousMac)}</div>` : ''}
+          </td>
+          <td><span class="device-status ${stateCls}">${stateLabel}</span></td>
+          <td>${remaining}</td>
+          <td class="radius-muted" title="${esc(s.firstSeen)}">${s.firstSeen ? this.formatTimeAgo(s.firstSeen) : '-'}</td>
+          <td class="radius-muted" title="${esc(s.lastSeen)}">${s.lastSeen ? this.formatTimeAgo(s.lastSeen) : '-'}</td>
+          <td class="radius-actions">${actions || '<span class="radius-muted">&mdash;</span>'}</td>
+        </tr>`;
+    }).join('');
+  },
+
+  bindRadiusDeviceDetailActions(container, detail) {
+    const device = (detail && detail.device) || {};
+    const bar = container.querySelector('[data-radius-detail-actions]');
+    if (bar) {
+      bar.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-action]');
+        if (!btn) return;
+        this.handleRadiusDeviceAction(btn.dataset.action, device);
+      });
+    }
+    container.querySelectorAll('button[data-session-action]').forEach((btn) => {
+      btn.addEventListener('click', () => this.handleRadiusSessionAction(btn.dataset.sessionAction, btn));
+    });
+  },
+
+  async handleRadiusSessionAction(action, btn) {
+    if (this._radiusMutationBusy || !btn) return;
+    const routerId = this.selectedRouterId;
+    if (action === 'disconnect') {
+      if (!confirm('Disconnect this session now? The device drops off the hotspot and must log in again.')) return;
+      const activeId = (this._radiusDeviceDetail && this._radiusDeviceDetail.activeRow || {}).mikrotikActiveId;
+      if (!activeId) return;
+      await this.runRadiusDeviceMutation(routerId, () => api.removeActiveConnection(routerId, activeId));
+    } else if (action === 'remove') {
+      const sessionId = Number(btn.dataset.sessionId);
+      if (!sessionId) return;
+      if (!confirm(`Delete session #${sessionId}? The device keeps its current connection, but the portal issues a new token the next time it logs in.`)) return;
+      await this.runRadiusDeviceMutation(routerId, () => api.deleteDeviceSession(routerId, sessionId));
     }
   },
 
@@ -5911,17 +6154,18 @@ const App = {
       this.toast(result.message || 'Device updated', 'success');
       if (result.warning) this.toast(result.warning, 'warning');
       if (this.currentPage === 'radius' && this.selectedRouterId === routerId &&
-        (this.radiusTab === 'active' || this.radiusTab === 'offline')) {
-        const devices = this.mapActiveDevices(await api.getActiveDevices(routerId));
-        if (this._radiusDeviceViewId !== viewId || this.selectedRouterId !== routerId) return;
-        this._radiusDevices = devices;
-        if (this.radiusTab === 'active') {
-          this.rerenderRadiusDeviceRows();
-          this.updateRadiusFilterCounts(devices);
-          this.updateRadiusKpiValues(devices, null);
+        this.radiusTab === 'devices') {
+        if (this._radiusDeviceKey) {
+          // The device screen reloads itself: the mutation may have deleted it.
+          this.loadRadiusTab();
         } else {
-          this.rerenderRadiusOfflineDeviceRows();
-          this.updateRadiusOfflineCounts(devices);
+          const payload = await api.getRadiusDevices(routerId);
+          if (this._radiusDeviceViewId !== viewId || this.selectedRouterId !== routerId) return;
+          this._radiusDevices = payload.devices || [];
+          this._radiusDeviceCounts = payload.counts || this._radiusDeviceCounts;
+          this.rerenderRadiusDeviceRows();
+          this.updateRadiusFilterCounts(this._radiusDevices, this._radiusDeviceCounts);
+          this.updateRadiusKpiValues(this._radiusDevices, null);
         }
       }
     } catch (err) {
@@ -5943,16 +6187,30 @@ const App = {
       }
     } else if (action === 'remove') {
       if (confirm(`Delete "${label}" and its managed block/bypass rule? Its current session will be disconnected. Paid accounts/history are retained, and reconnecting devices can appear again. Use Block to prevent access.`)) {
-        await this.runRadiusDeviceMutation(routerId, () => api.deleteActiveDevice(routerId, device.id));
+        await this.runRadiusDeviceMutation(routerId, () => this.applyToDeviceRows(routerId, device,
+          (id) => api.deleteActiveDevice(routerId, id)));
       }
     } else if (['blocked', 'bypassed', 'normal'].includes(action)) {
       const explanation = action === 'blocked' ? 'Block internet access on this router'
         : action === 'bypassed' ? 'Allow internet without login or paid time on this router'
         : 'Restore normal login and paid-time requirements on this router';
       if (confirm(`${explanation} for "${label}"? The current session will be disconnected.`)) {
-        await this.runRadiusDeviceMutation(routerId, () => api.setActiveDeviceAccess(routerId, device.id, action));
+        await this.runRadiusDeviceMutation(routerId, () => this.applyToDeviceRows(routerId, device,
+          (id) => api.setActiveDeviceAccess(routerId, id, action)));
       }
     }
+  },
+
+  // A device row folds every MAC the device ever used, so an access change has
+  // to reach all of them - otherwise the next MAC randomisation escapes a block.
+  async applyToDeviceRows(routerId, device, run) {
+    const ids = (device['device-ids'] && device['device-ids'].length) ? device['device-ids'] : [device.id];
+    let last = null;
+    for (const id of ids) {
+      if (id === null || id === undefined) continue;
+      last = await run(id);
+    }
+    return last || { message: 'Device updated' };
   },
 
   radiusDeviceTimeCell(device) {
@@ -5969,12 +6227,17 @@ const App = {
   },
 
   radiusDeviceRowKey(d) {
-    return JSON.stringify([d.id, d['is-active'], d['access-mode'], d['host-name'], d['mac-address'], d.address, d.user, d.server, d['login-by'], d['.id']]);
+    return JSON.stringify([
+      d.id, d.state, d['is-active'], d['access-mode'], d['host-name'], d['mac-address'], d.address,
+      d.user, d.server, d['login-by'], d['.id'], (d['left-behind-macs'] || []).length,
+    ]);
   },
 
   renderRadiusKpiCards(devices, stats) {
     const list = devices || [];
-    const online = list.filter((d) => d['is-active'] === true).length;
+    const online = list.filter((d) => d.state === 'online').length;
+    const roaming = list.filter((d) => d.state === 'roaming').length;
+    const offline = list.length - online - roaming;
     const icons = this.radiusIcons;
 
     const kpis = [
@@ -5986,7 +6249,7 @@ const App = {
       {
         key: 'devices', label: 'Known Devices', icon: icons.monitor, accent: 'kpi-primary',
         value: list.length,
-        sub: `${list.length - online} offline`,
+        sub: `${roaming} roaming · ${offline} offline`,
       },
       {
         key: 'sessions', label: 'Sessions Today', icon: icons.clock, accent: 'kpi-violet',
@@ -6030,9 +6293,11 @@ const App = {
 
   updateRadiusKpiValues(devices, stats) {
     const list = devices || [];
-    const online = list.filter((d) => d['is-active'] === true).length;
+    const online = list.filter((d) => d.state === 'online').length;
+    const roaming = list.filter((d) => d.state === 'roaming').length;
+    const offline = list.length - online - roaming;
     this.setRadiusKpi('online', online, `of ${list.length} known device${list.length === 1 ? '' : 's'}`);
-    this.setRadiusKpi('devices', list.length, `${list.length - online} offline`);
+    this.setRadiusKpi('devices', list.length, `${roaming} roaming · ${offline} offline`);
     if (stats) {
       this.setRadiusKpi('sessions', stats.todaySessions || 0, 'logins since midnight');
       this.setRadiusKpi('down', this.formatBytes(stats.todayBytesIn || 0), 'inbound traffic');
@@ -6052,7 +6317,7 @@ const App = {
         : (opts.emptyText || 'Devices will appear here as soon as they connect to this router.');
       return `
         <tr class="radius-no-devices">
-          <td colspan="10">
+          <td colspan="9">
             <div class="radius-empty-state">
               <span class="radius-empty-icon">${this.radiusIcons.wifiOff}</span>
               <h4>${title}</h4>
@@ -6069,7 +6334,10 @@ const App = {
     const icons = this.radiusIcons;
 
     return list.map((d) => {
-      const isActive = d['is-active'] === true;
+      const state = d.state || (d['is-active'] === true ? 'online' : 'offline');
+      const stateMeta = this.radiusStateMeta(state);
+      const isActive = state === 'online';
+      const leftBehind = (d['left-behind-macs'] || []).length;
       const mac = d['mac-address'] || '';
       const hostname = (d['host-name'] && d['host-name'] !== '-') ? d['host-name'] : '';
       const displayName = hostname || mac || 'Unknown device';
@@ -6085,11 +6353,6 @@ const App = {
       const outPct = dataTotal ? ((bytesOut / dataTotal) * 100).toFixed(1) : 0;
 
       const sessionCell = this.radiusDeviceTimeCell(d);
-
-      // The Offline Devices table swaps the live throughput column for the time
-      // the session ended, which is the only thing that still changes.
-      const endedAt = d['ended-at'] || '';
-      const endedCell = `<span class="radius-muted" data-field="ended-at" title="${escAttr(endedAt)}">${endedAt ? this.formatTimeAgo(endedAt) : '&mdash;'}</span>`;
 
       const trafficCell = isActive
         ? `
@@ -6119,28 +6382,18 @@ const App = {
           </div>
         </div>`;
 
-      const statusCell = (isActive
-        ? '<span class="device-status device-status-active">Online</span>'
-        : '<span class="device-status device-status-offline">Offline</span>') +
+      const statusCell = `<span class="device-status ${stateMeta.cls}">${stateMeta.label}</span>` +
         (accessMode === 'blocked' ? '<span class="device-status radius-access-blocked">Blocked</span>'
-          : accessMode === 'bypassed' ? '<span class="device-status radius-access-bypassed">Bypassed</span>' : '');
-
-      const actions = `<div class="radius-device-controls">
-        <button class="icon-btn" data-action="edit" title="Edit hostname" aria-label="Edit hostname">${icons.edit}</button>
-        <button class="btn btn-sm btn-outline" data-action="time">Add Time</button>
-        <button class="btn btn-sm btn-outline" data-action="${accessMode === 'blocked' ? 'normal' : 'blocked'}">${accessMode === 'blocked' ? 'Unblock' : 'Block'}</button>
-        <button class="btn btn-sm btn-outline" data-action="${accessMode === 'bypassed' ? 'normal' : 'bypassed'}">${accessMode === 'bypassed' ? 'Normal' : 'Bypass'}</button>
-        ${isActive && d['.id'] ? `<button class="icon-btn icon-btn-danger" data-action="disconnect" title="Disconnect device" aria-label="Disconnect device">${icons.power}</button>` : ''}
-        <button class="icon-btn icon-btn-danger" data-action="remove" title="Delete device" aria-label="Delete device">${icons.trash}</button>
-      </div>`;
+          : accessMode === 'bypassed' ? '<span class="device-status radius-access-bypassed">Bypassed</span>' : '') +
+        (leftBehind ? `<span class="radius-left-badge" title="Older MACs this device left behind">+${leftBehind} MAC${leftBehind === 1 ? '' : 's'}</span>` : '');
 
       return `
-        <tr data-active-id="${escAttr(d.id)}" data-row-key="${escAttr(this.radiusDeviceRowKey(d))}" data-active="${isActive ? '1' : '0'}"${isActive ? '' : ' class="radius-row-offline"'}>
+        <tr data-device-key="${escAttr(d.key || '')}" data-row-key="${escAttr(this.radiusDeviceRowKey(d))}" data-state="${escAttr(state)}"${isActive ? '' : ' class="radius-row-offline"'}>
           <td>
             <div class="device-cell">
               <span class="device-avatar" style="background: hsl(${hue}, 62%, 45%)">${this.escapeHtml(initials)}</span>
               <div class="device-names">
-                <span class="device-name" data-field="hostname" data-hostname="${escAttr(hostname)}">${this.escapeHtml(displayName)}</span>
+                <button type="button" class="device-name device-name-link" data-field="hostname" data-hostname="${escAttr(hostname)}" data-device-key="${escAttr(d.key || '')}" title="Open this device">${this.escapeHtml(displayName)}</button>
                 <span class="device-mac">${mac ? this.escapeHtml(mac) : 'MAC unavailable'}</span>
               </div>
             </div>
@@ -6155,10 +6408,9 @@ const App = {
           <td>${statusCell}</td>
           <td class="radius-mono" data-field="uptime">${this.escapeHtml(d.uptime || '-')}</td>
           <td data-field="device-time">${sessionCell}</td>
-          <td>${opts.endedColumn ? endedCell : trafficCell}</td>
+          <td>${trafficCell}</td>
           <td>${dataCell}</td>
           <td class="radius-muted" data-field="last-seen" title="${escAttr(d['last-seen'] || '')}">${this.formatTimeAgo(d['last-seen'])}</td>
-          <td class="radius-actions">${actions}</td>
         </tr>`;
     }).join('');
   },
@@ -6169,7 +6421,7 @@ const App = {
     const tbody = document.getElementById(tbodyId);
     if (!tbody) return;
 
-    const rows = Array.from(tbody.querySelectorAll('tr[data-active-id]'));
+    const rows = Array.from(tbody.querySelectorAll('tr[data-device-key]'));
     const rowKey = (d) => this.radiusDeviceRowKey(d);
     const domKey = (r) => r.dataset.rowKey;
 
@@ -6193,14 +6445,8 @@ const App = {
       const timeCell = row.querySelector('[data-field="device-time"]');
       if (timeCell) timeCell.innerHTML = this.radiusDeviceTimeCell(device);
 
-      const endedCell = row.querySelector('[data-field="ended-at"]');
-      if (endedCell) {
-        endedCell.textContent = device['ended-at'] ? this.formatTimeAgo(device['ended-at']) : '\u2014';
-        endedCell.title = device['ended-at'] || '';
-      }
-
       // Ended sessions keep their stored values - only live ones animate.
-      if (device['is-active'] !== true) return;
+      if (device.state !== 'online') return;
 
       const rxRate = device['rx-rate'] || '0 bps';
       const txRate = device['tx-rate'] || '0 bps';
@@ -6231,70 +6477,29 @@ const App = {
     });
   },
 
-  refreshRadiusActiveDeviceRows(devices) {
+  refreshRadiusDeviceRows(devices) {
     this.refreshRadiusRows('radius-active-devices-tbody', this.filterRadiusDevices(devices));
   },
 
-  refreshRadiusOfflineDeviceRows(devices) {
-    this.refreshRadiusRows('radius-offline-devices-tbody',
-      this.filterRadiusOfflineDevices(devices), this.radiusOfflineRowOpts());
-  },
-
   filterRadiusDevices(devices) {
-    // The Active tab only lists devices that are on the router now. Offline and
-    // ended sessions are moved to the Offline Devices tab.
-    let list = (devices || []).filter((d) => d['is-active'] === true);
+    let list = devices || [];
+    const filter = this._radiusDeviceFilter || 'all';
 
-    if (['blocked', 'bypassed'].includes(this._radiusDeviceFilter)) {
-      list = list.filter((d) => d['access-mode'] === this._radiusDeviceFilter);
+    if (['online', 'roaming', 'offline'].includes(filter)) {
+      list = list.filter((d) => (d.state || (d['is-active'] === true ? 'online' : 'offline')) === filter);
+    } else if (['blocked', 'bypassed'].includes(filter)) {
+      list = list.filter((d) => d['access-mode'] === filter);
     }
 
     const q = (this._radiusDeviceSearch || '').trim().toLowerCase();
     if (q) {
       list = list.filter((d) =>
-        [d['mac-address'], d.address, d['host-name'], d.user, d.server]
+        [d['mac-address'], d.address, d['host-name'], d.user, d.server, ...(d['left-behind-macs'] || [])]
           .some((v) => String(v || '').toLowerCase().includes(q))
       );
     }
 
     return list;
-  },
-
-  filterRadiusOfflineDevices(devices) {
-    const offline = (devices || []).filter((d) => d['is-active'] !== true);
-    let list = offline;
-
-    if (this._radiusOfflineFilter === 'ended') {
-      list = offline.filter((d) => !!d['ended-at']);
-    } else if (['blocked', 'bypassed'].includes(this._radiusOfflineFilter)) {
-      list = offline.filter((d) => d['access-mode'] === this._radiusOfflineFilter);
-    }
-
-    const q = (this._radiusOfflineSearch || '').trim().toLowerCase();
-    if (q) {
-      list = list.filter((d) =>
-        [d['mac-address'], d.address, d['host-name'], d.user, d.server]
-          .some((v) => String(v || '').toLowerCase().includes(q))
-      );
-    }
-
-    // Most recently ended first, so the freshest drop-offs stay on top.
-    const stamp = (d) => {
-      const ts = new Date(String(d['ended-at'] || d['last-seen'] || '').replace(' ', 'T')).getTime();
-      return isNaN(ts) ? 0 : ts;
-    };
-    return list.slice().sort((a, b) => stamp(b) - stamp(a));
-  },
-
-  radiusOfflineRowOpts() {
-    return {
-      search: this._radiusOfflineSearch,
-      endedColumn: true,
-      emptyTitle: 'No offline devices',
-      emptyText: 'Devices move here when they disconnect or when their paid session ends.',
-      noMatchTitle: 'No matching offline devices',
-      noMatchText: 'No offline device matches your search. Try a different MAC, IP, hostname or username.',
-    };
   },
 
   rerenderRadiusDeviceRows() {
@@ -6303,65 +6508,21 @@ const App = {
     tbody.innerHTML = this.renderRadiusDeviceRows(this.filterRadiusDevices(this._radiusDevices || []));
   },
 
-  rerenderRadiusOfflineDeviceRows() {
-    const tbody = document.getElementById('radius-offline-devices-tbody');
-    if (!tbody) return;
-    tbody.innerHTML = this.renderRadiusDeviceRows(
-      this.filterRadiusOfflineDevices(this._radiusDevices || []), this.radiusOfflineRowOpts());
-  },
-
-  updateRadiusFilterCounts(devices) {
+  updateRadiusFilterCounts(devices, counts) {
     const list = devices || [];
-    const online = list.filter((d) => d['is-active'] === true);
-    const offline = list.length - online.length;
-    const counts = {
-      all: online.length,
-      online: online.length,
-      offline,
-      blocked: online.filter((d) => d['access-mode'] === 'blocked').length,
-      bypassed: online.filter((d) => d['access-mode'] === 'bypassed').length,
+    const resolved = counts || {
+      all: list.length,
+      online: list.filter((d) => d.state === 'online').length,
+      roaming: list.filter((d) => d.state === 'roaming').length,
+      offline: list.filter((d) => d.state === 'offline').length,
+      blocked: list.filter((d) => d['access-mode'] === 'blocked').length,
+      bypassed: list.filter((d) => d['access-mode'] === 'bypassed').length,
     };
 
     document.querySelectorAll('[data-radius-count]').forEach((el) => {
-      if (counts[el.dataset.radiusCount] !== undefined) el.textContent = counts[el.dataset.radiusCount];
+      const key = el.dataset.radiusCount;
+      if (resolved[key] !== undefined) el.textContent = resolved[key];
     });
-    this.updateRadiusOfflineTabBadge(offline);
-  },
-
-  updateRadiusOfflineCounts(devices) {
-    const offline = (devices || []).filter((d) => d['is-active'] !== true);
-    const counts = {
-      all: offline.length,
-      ended: offline.filter((d) => !!d['ended-at']).length,
-      blocked: offline.filter((d) => d['access-mode'] === 'blocked').length,
-      bypassed: offline.filter((d) => d['access-mode'] === 'bypassed').length,
-    };
-
-    document.querySelectorAll('[data-radius-offline-count]').forEach((el) => {
-      const key = el.dataset.radiusOfflineCount;
-      if (counts[key] !== undefined) el.textContent = counts[key];
-    });
-    this.updateRadiusOfflineTabBadge(offline.length);
-  },
-
-  updateRadiusOfflineTabBadge(count) {
-    const badge = document.getElementById('radius-offline-tab-badge');
-    if (!badge || typeof count !== 'number') return;
-    badge.textContent = String(count);
-    badge.style.display = count > 0 ? 'inline-flex' : 'none';
-  },
-
-  // Cosmetic badge fill when the RADIUS page opens on a tab that never loads
-  // the device list (Profiles / Sessions / Logs).
-  async refreshRadiusOfflineBadge() {
-    const routerId = this.selectedRouterId;
-    try {
-      const devices = this.mapActiveDevices(await api.getActiveDevices(routerId));
-      if (this.currentPage !== 'radius' || this.selectedRouterId !== routerId) return;
-      this.updateRadiusOfflineTabBadge(devices.filter((d) => d['is-active'] !== true).length);
-    } catch (err) {
-      // A failed count must never break the page.
-    }
   },
 
   // Deterministic per-device identity helpers for the avatars.
@@ -6405,10 +6566,6 @@ const App = {
     if (this._radiusStatsInterval) {
       clearInterval(this._radiusStatsInterval);
       this._radiusStatsInterval = null;
-    }
-    if (this._radiusOfflineInterval) {
-      clearInterval(this._radiusOfflineInterval);
-      this._radiusOfflineInterval = null;
     }
     if (this._radiusLogsInterval) {
       clearInterval(this._radiusLogsInterval);

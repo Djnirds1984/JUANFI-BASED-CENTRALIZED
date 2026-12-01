@@ -2224,6 +2224,12 @@ select optgroup {
   background: var(--border);
 }
 
+/* Gone for less than the grace window, or still online on another router. */
+.device-status-roaming {
+  color: var(--warning);
+  background: rgba(217, 119, 6, 0.14);
+}
+
 .voucher-status {
   display: flex;
   align-items: center;
@@ -2791,6 +2797,141 @@ tr.radius-row-offline:hover td {
   font-size: 0.8125rem;
 }
 
+/* A MAC this device walked away from - kept visible instead of disappearing. */
+.radius-left-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 0.35rem;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background: var(--border);
+  color: var(--text-muted);
+  font-size: 0.625rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+/* RADIUS > device screen: the drill-in that replaced the Sessions subpage. */
+.radius-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  padding: 1rem;
+}
+
+.radius-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.radius-detail-head-main,
+.radius-detail-head-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.radius-detail-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.radius-detail-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 2px;
+  font-size: 0.78rem;
+}
+
+.radius-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.radius-detail-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 0.75rem;
+}
+
+.radius-detail-stat {
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+
+.radius-detail-stat-label {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-size: 0.6875rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.radius-detail-stat-value {
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.radius-detail-section {
+  padding: 0.875rem 1rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  box-shadow: var(--shadow);
+}
+
+.radius-detail-section h4 {
+  margin: 0 0 0.5rem;
+  font-size: 0.9375rem;
+}
+
+.radius-detail-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.radius-detail-section-head h4 {
+  margin: 0;
+}
+
+.radius-detail-table {
+  width: 100%;
+}
+
+.radius-detail-account {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 0.75rem;
+  font-size: 0.875rem;
+}
+
+.radius-session-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+}
+
 /* Device identity column */
 .device-cell {
   display: flex;
@@ -2826,6 +2967,29 @@ tr.radius-row-offline:hover td {
   max-width: 220px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* The name is the drill-in button that opens the device screen. */
+.device-name-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  font-size: 0.875rem;
+  text-align: left;
+  cursor: pointer;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.device-name-link:hover,
+.device-name-link:focus-visible {
+  color: var(--primary);
+  text-decoration: underline;
 }
 
 .device-mac {
@@ -3866,3 +4030,36 @@ input[type="checkbox"] {
   .chat-threads-card { max-height: 260px; }
   .chat-convo-card { height: calc(100vh - 260px); min-height: 420px; }
 }
+
+/* Hotspot server teardown: what setup created, offered per group on delete. */
+.teardown-intro {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.teardown-empty { margin: 0; font-size: 13px; color: var(--text-muted); }
+.teardown-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+.teardown-row:hover { border-color: var(--primary); }
+.teardown-row input[type="checkbox"] { margin-top: 3px; flex: 0 0 auto; }
+.teardown-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.teardown-text strong { font-size: 13px; }
+.teardown-detail { font-size: 12px; color: var(--text-muted); }
+.teardown-items {
+  font-size: 12px;
+  color: var(--text);
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.teardown-row-blocked { opacity: .7; cursor: not-allowed; background: transparent; }
+.teardown-warn { font-size: 12px; color: var(--warning); }

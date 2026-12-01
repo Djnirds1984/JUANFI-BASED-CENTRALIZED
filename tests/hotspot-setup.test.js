@@ -10,11 +10,13 @@ function fakeRouter(options = {}) {
     addresses: options.addresses || [],
     pools: [],
     dhcp: [],
+    leases: [],
     networks: [],
     hotspotProfiles: [],
     hotspotServers: [],
     userProfiles: [],
     users: [],
+    vlans: options.vlans || [],
     calls: [],
   };
   let nextId = 1;
@@ -53,6 +55,33 @@ function fakeRouter(options = {}) {
       return row;
     }
     if (method === 'GET' && path === '/ip/dhcp-server') return state.dhcp;
+    if (method === 'GET' && path === '/ip/dhcp-server/lease') return state.leases;
+    if (method === 'GET' && path === '/ip/dhcp-server/network') return state.networks;
+    if (method === 'GET' && path === '/ip/hotspot/user') return state.users;
+    if (method === 'GET' && path === '/interface/vlan') return state.vlans;
+    if (method === 'DELETE') {
+      // Same menu order RouterOS resolves: the longest, most specific path wins.
+      const menus = [
+        ['/ip/hotspot/user/profile/', state.userProfiles],
+        ['/ip/hotspot/user/', state.users],
+        ['/ip/hotspot/profile/', state.hotspotProfiles],
+        ['/ip/hotspot/', state.hotspotServers],
+        ['/ip/dhcp-server/lease/', state.leases],
+        ['/ip/dhcp-server/network/', state.networks],
+        ['/ip/dhcp-server/', state.dhcp],
+        ['/ip/pool/', state.pools],
+        ['/ip/address/', state.addresses],
+        ['/interface/vlan/', state.vlans],
+      ];
+      const menu = menus.find(([prefix]) => path.startsWith(prefix));
+      if (menu) {
+        const target = path.slice(menu[0].length);
+        const index = menu[1].findIndex((row) => row['.id'] === target);
+        if (index === -1) fail('no such item');
+        menu[1].splice(index, 1);
+        return null;
+      }
+    }
     if (method === 'PATCH' && path.startsWith('/ip/dhcp-server/')) {
       const row = state.dhcp.find((s) => s['.id'] === path.split('/').pop());
       // Older REST builds only accept `pool`, not `address-pool`.
@@ -219,4 +248,141 @@ test('invalid hotspot addresses are rejected before any router write', async () 
     await assert.rejects(() => mt.setupHotspot(1, { ...baseConfig, address }), /Invalid/);
     assert.equal(state.calls.length, 0, `${address} must not reach the router`);
   }
+});
+
+const byKey = (plan) => Object.fromEntries(plan.groups.map((g) => [g.key, g]));
+
+test('the teardown plan lists everything the setup created for the interface', async () => {
+  const state = fakeRouter();
+  await mt.setupHotspot(1, baseConfig);
+
+  const plan = await mt.getHotspotTeardown(1, state.hotspotServers[0]['.id']);
+  const groups = byKey(plan);
+
+  assert.equal(plan.server.interface, 'bridge-lan');
+  assert.equal(plan.server.pool, 'hs-pool-bridge-lan');
+  assert.deepEqual(groups.pool.items.map((i) => i.label), ['hs-pool-bridge-lan 10.0.100.10-10.0.100.254']);
+  assert.deepEqual(groups.dhcpServer.items.map((i) => i.label), ['dhcp-bridge-lan on bridge-lan']);
+  assert.deepEqual(groups.dhcpNetwork.items.map((i) => i.label), ['10.0.100.0/24 gateway 10.0.100.1']);
+  assert.deepEqual(groups.address.items.map((i) => i.label), ['10.0.100.1/24 on bridge-lan (Hotspot)']);
+  assert.deepEqual(groups.profile.items.map((i) => i.label), ['hsprof1 (dns hotspot.local)']);
+  assert.deepEqual(groups.userProfile.items.map((i) => i.label), ['hsuser-bridge-lan (rate 1M/1M)']);
+  assert.deepEqual(groups.users.items.map((i) => i.label), ['admin - Hotspot Admin']);
+  // Nothing to remove where nothing exists.
+  assert.equal(groups.vlan.items.length, 0);
+  assert.equal(groups.dhcpLeases.items.length, 0);
+  assert.ok(plan.groups.every((g) => g.items.length === 0 || g.removable), 'nothing is blocked on a single server');
+});
+
+test('deleting with a purge removes the pool, DHCP pieces, profiles, user and address', async () => {
+  const state = fakeRouter();
+  await mt.setupHotspot(1, baseConfig);
+  const serverId = state.hotspotServers[0]['.id'];
+
+  const result = await mt.deleteHotspotServer(1, serverId, [
+    'users', 'userProfile', 'profile', 'dhcpServer', 'dhcpNetwork', 'pool', 'address',
+  ]);
+
+  assert.equal(state.hotspotServers.length, 0);
+  assert.equal(state.users.length, 0);
+  assert.equal(state.userProfiles.length, 0);
+  assert.equal(state.hotspotProfiles.length, 0);
+  assert.equal(state.dhcp.length, 0);
+  assert.equal(state.networks.length, 0);
+  assert.equal(state.pools.length, 0);
+  assert.equal(state.addresses.length, 0);
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.skipped, []);
+  assert.equal(result.deleted[0], 'hotspot server hotspot-bridge-lan');
+  assert.ok(result.deleted.includes('Address pool: hs-pool-bridge-lan 10.0.100.10-10.0.100.254'));
+});
+
+test('deleting without a purge leaves every setup object on the router', async () => {
+  const state = fakeRouter();
+  await mt.setupHotspot(1, baseConfig);
+
+  const result = await mt.deleteHotspotServer(1, state.hotspotServers[0]['.id']);
+
+  assert.equal(state.hotspotServers.length, 0);
+  assert.equal(state.users.length, 1);
+  assert.equal(state.userProfiles.length, 1);
+  assert.equal(state.hotspotProfiles.length, 1);
+  assert.equal(state.dhcp.length, 1);
+  assert.equal(state.networks.length, 1);
+  assert.equal(state.pools.length, 1);
+  assert.equal(state.addresses.length, 1);
+  assert.deepEqual(result.deleted, ['hotspot server hotspot-bridge-lan']);
+});
+
+test('a profile and pool still used by another server are kept', async () => {
+  const state = fakeRouter();
+  await mt.setupHotspot(1, baseConfig);
+  const serverId = state.hotspotServers[0]['.id'];
+  state.hotspotServers.push({
+    '.id': '*other', name: 'hotspot-vlan20', interface: 'vlan20', profile: 'hsprof1', pool: 'hs-pool-bridge-lan',
+  });
+
+  const groups = byKey(await mt.getHotspotTeardown(1, serverId));
+  assert.equal(groups.profile.removable, false);
+  assert.match(groups.profile.blockedReason, /hotspot server hotspot-vlan20/);
+  assert.equal(groups.pool.removable, false);
+  assert.match(groups.pool.blockedReason, /pool still used by hotspot server hotspot-vlan20/);
+
+  const result = await mt.deleteHotspotServer(1, serverId, ['profile', 'pool']);
+  assert.equal(state.hotspotProfiles.length, 1);
+  assert.equal(state.pools.length, 1);
+  assert.equal(result.skipped.length, 2);
+  assert.equal(result.failed.length, 0);
+});
+
+test('another server on the same interface keeps the address, DHCP server and pool', async () => {
+  const state = fakeRouter();
+  await mt.setupHotspot(1, baseConfig);
+  const serverId = state.hotspotServers[0]['.id'];
+  state.hotspotServers.push({ '.id': '*second', name: 'hotspot-bridge-lan-2', interface: 'bridge-lan', profile: 'hsprof1' });
+
+  const groups = byKey(await mt.getHotspotTeardown(1, serverId));
+  assert.equal(groups.address.removable, false);
+  assert.match(groups.address.blockedReason, /still used by hotspot-bridge-lan-2/);
+  assert.equal(groups.dhcpServer.removable, false);
+  assert.equal(groups.dhcpNetwork.removable, false);
+});
+
+test('a management address sharing the interface is never offered', async () => {
+  const state = fakeRouter({ addresses: [{ '.id': '*mgmt', address: '10.0.0.251/24', interface: 'bridge-lan' }] });
+  await mt.setupHotspot(1, baseConfig);
+
+  const groups = byKey(await mt.getHotspotTeardown(1, state.hotspotServers[0]['.id']));
+  assert.deepEqual(groups.address.items.map((i) => i.label), ['10.0.100.1/24 on bridge-lan (Hotspot)']);
+  assert.deepEqual(groups.dhcpNetwork.items.map((i) => i.label), ['10.0.100.0/24 gateway 10.0.100.1']);
+
+  await mt.deleteHotspotServer(1, state.hotspotServers[0]['.id'], ['address']);
+  assert.equal(state.addresses.length, 1);
+  assert.equal(state.addresses[0]['.id'], '*mgmt', 'the management address must survive');
+});
+
+test('a hotspot running on a VLAN offers the VLAN interface itself', async () => {
+  const state = fakeRouter({ vlans: [{ '.id': '*v1', name: 'vlan20-hotspot', 'vlan-id': '20' }] });
+  await mt.setupHotspot(1, {
+    ...baseConfig,
+    interface: 'vlan20-hotspot',
+    address: '10.0.200.1',
+    poolStart: '10.0.200.10',
+    poolEnd: '10.0.200.254',
+  });
+  const serverId = state.hotspotServers[0]['.id'];
+
+  const groups = byKey(await mt.getHotspotTeardown(1, serverId));
+  assert.equal(groups.vlan.removable, true);
+  assert.deepEqual(groups.vlan.items.map((i) => i.label), ['vlan20-hotspot (vlan 20)']);
+  assert.deepEqual(groups.dhcpNetwork.items.map((i) => i.label), ['10.0.200.0/24 gateway 10.0.200.1']);
+  // The VLAN is only dropped when it was asked for.
+  assert.equal(groups.pool.items.length, 1);
+
+  const result = await mt.deleteHotspotServer(1, serverId, [
+    'users', 'userProfile', 'dhcpServer', 'dhcpNetwork', 'pool', 'address', 'vlan',
+  ]);
+  assert.equal(state.vlans.length, 0);
+  assert.equal(state.pools.length, 0);
+  assert.deepEqual(result.failed, []);
 });

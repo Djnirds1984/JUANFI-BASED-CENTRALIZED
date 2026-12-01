@@ -216,7 +216,12 @@ router.get('/check-session', async (req: Request, res: Response) => {
     try {
       if (mikroTikService.isConnected(routerId)) {
         liveChecked = true;
-        const live = await mikroTikService.getActiveConnections(routerId);
+        // Only the active table is needed for identity + time left. Reading the
+        // full inventory here (host names, DHCP leases, rates) cost ~175 ms and
+        // ~175 KB of router time on every keep-alive - at 100 open portals that
+        // alone saturated the router's single REST service and made roam
+        // restores wait behind it.
+        const live = await mikroTikService.getActiveSessions(routerId);
         const conn = (Array.isArray(live) ? live : []).find((c: any) => {
           const connMac = String(c.mac || c['mac-address'] || '').toLowerCase().replace(/[^0-9a-f]/g, '');
           const connUser = String(c.user || '').toUpperCase();
@@ -249,7 +254,7 @@ router.get('/check-session', async (req: Request, res: Response) => {
     // panel with a RESUME button instead of "no session".
     if (!hotspotUser) {
       const pausedAcct = db.prepare(
-        'SELECT id, username FROM hotspot_users WHERE router_id = ? AND username = ? AND paused = 1'
+        'SELECT id, username, paused_auto FROM hotspot_users WHERE router_id = ? AND username = ? AND paused = 1'
       ).get(routerId, effectiveUsername) as any;
       if (pausedAcct) {
         const sess = db.prepare(
@@ -266,6 +271,11 @@ router.get('/check-session', async (req: Request, res: Response) => {
             online: false,
             liveChecked,
             paused: true,
+            // Set only when the BACKGROUND sync froze the account because the
+            // device dropped off the router. The portal resumes that one
+            // automatically (the customer never asked to pause); a manual
+            // pause keeps its RESUME button.
+            pausedAuto: Number(pausedAcct.paused_auto) === 1,
             username: effectiveUsername,
           });
           return;
@@ -373,10 +383,11 @@ router.post('/logout', (req: Request, res: Response) => {
     const db = getDb();
 
     // Case/separator tolerant so logout targets the real account row.
-    // Clear `paused` too: a logout forfeits the balance, it must not look like
-    // a paused session (which would offer RESUME) on the next portal visit.
+    // Clear `paused`/`paused_auto` too: a logout forfeits the balance, it must
+    // not look like a paused session (which would offer RESUME) on the next
+    // portal visit.
     db.prepare(
-      `UPDATE hotspot_users SET disabled = 1, paused = 0, expiry_at = NULL, updated_at = datetime('now')
+      `UPDATE hotspot_users SET disabled = 1, paused = 0, paused_auto = 0, expiry_at = NULL, updated_at = datetime('now')
        WHERE router_id = ?
          AND (LOWER(username) = LOWER(?)
               OR UPPER(REPLACE(REPLACE(username, ':', ''), '-', '')) = ?)`
@@ -458,7 +469,7 @@ router.post('/pause', async (req: Request, res: Response) => {
     let remaining = 0;
     try {
       if (mikroTikService.isConnected(routerId)) {
-        const live = await mikroTikService.getActiveConnections(routerId);
+        const live = await mikroTikService.getActiveSessions(routerId);
         const conn = (Array.isArray(live) ? live : []).find((c: any) => {
           const connMac = String(c.mac || c['mac-address'] || '').toLowerCase().replace(/[^0-9a-f]/g, '');
           const connUser = String(c.user || '').toUpperCase();
@@ -494,7 +505,7 @@ router.post('/pause', async (req: Request, res: Response) => {
     const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
     const apply = db.transaction(() => {
       db.prepare(
-        `UPDATE hotspot_users SET disabled = 1, paused = 1, expiry_at = NULL, updated_at = datetime('now') WHERE id = ?`
+        `UPDATE hotspot_users SET disabled = 1, paused = 1, paused_auto = 0, expiry_at = NULL, updated_at = datetime('now') WHERE id = ?`
       ).run(acct.id);
       // Upsert the session row that holds the frozen balance. Prefer the row
       // that owns this MAC, else the one bound to the account username.
@@ -562,7 +573,7 @@ router.post('/resume', async (req: Request, res: Response) => {
 
     const expiryAt = new Date(Date.now() + remaining * 1000).toISOString().replace('T', ' ').slice(0, 19);
     db.prepare(
-      `UPDATE hotspot_users SET disabled = 0, paused = 0, expiry_at = ?, updated_at = datetime('now') WHERE id = ?`
+      `UPDATE hotspot_users SET disabled = 0, paused = 0, paused_auto = 0, expiry_at = ?, updated_at = datetime('now') WHERE id = ?`
     ).run(expiryAt, acct.id);
     db.prepare(
       `UPDATE device_sessions SET status = 'active', is_online = 0, remaining_seconds = ?, last_seen = datetime('now')

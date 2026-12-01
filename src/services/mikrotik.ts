@@ -57,6 +57,76 @@ export interface ActiveConnection {
   'tx-rate'?: string;
 }
 
+/** Objects the Hotspot Setup wizard can leave behind for one server. */
+export type HotspotTeardownKey =
+  | 'users'
+  | 'userProfile'
+  | 'profile'
+  | 'dhcpLeases'
+  | 'dhcpServer'
+  | 'dhcpNetwork'
+  | 'pool'
+  | 'address'
+  | 'vlan';
+
+export interface HotspotTeardownItem {
+  id: string;
+  label: string;
+}
+
+export interface HotspotTeardownGroup {
+  key: HotspotTeardownKey;
+  title: string;
+  detail: string;
+  items: HotspotTeardownItem[];
+  /** false when the objects are still used elsewhere and must stay. */
+  removable: boolean;
+  blockedReason?: string;
+}
+
+export interface HotspotTeardownPlan {
+  server: { id: string; name: string; interface: string; profile: string; pool: string };
+  groups: HotspotTeardownGroup[];
+}
+
+export interface HotspotTeardownResult {
+  deleted: string[];
+  skipped: { group: HotspotTeardownKey; label: string; reason: string }[];
+  failed: { group: HotspotTeardownKey; label: string; error: string }[];
+}
+
+/**
+ * Dependants first, the interface last: RouterOS refuses to drop an object that
+ * something else still points at.
+ */
+export const HOTSPOT_TEARDOWN_ORDER: HotspotTeardownKey[] = [
+  'users',
+  'userProfile',
+  'profile',
+  'dhcpLeases',
+  'dhcpServer',
+  'dhcpNetwork',
+  'pool',
+  'address',
+  'vlan',
+];
+
+/**
+ * One hotspot active entry, reduced to what identity decisions need: who it is
+ * and how much time it has left. Building the full ActiveConnection (hostnames,
+ * rates) for that answer meant reading the hotspot-host and DHCP-lease tables
+ * on every keep-alive, which is ~160 KB and ~140 ms of router time per call.
+ */
+export interface ActiveSession {
+  id: string;
+  /** Lower-case, colon separated, as RouterOS reports it. */
+  mac: string;
+  user: string;
+  address: string;
+  server: string;
+  'session-time-left'?: string;
+}
+
 export interface PppActive {
   '.id': string;
   name: string;
@@ -129,6 +199,29 @@ class MikroTikService {
   private lastActiveCount: Map<number, number> = new Map();
   private readonly MAX_RECONNECT_ATTEMPTS = 5;
   private readonly RECONNECT_DELAY = 5000;
+
+  /*
+   * The router's REST/API service is the panel's scarcest resource, and it is
+   * single: every read queues behind the one before it. One full device
+   * inventory is three tables (~175 ms, ~175 KB - the DHCP lease table alone is
+   * 98 KB), and every portal check-session used to start its own. With 100 open
+   * portals polling every 5s that is ~3500 ms of router time per second: the
+   * router never catches up, restore requests wait behind hundreds of reads,
+   * and the Pi's CPU stays at 2% because it is only waiting.
+   *
+   * So readers share one read: the cache serves repeats, and `*InFlight` makes
+   * concurrent callers await the same fetch instead of queueing their own.
+   * Names (hotspot host + DHCP lease) change rarely, so they get a longer life
+   * than the session list they decorate.
+   */
+  private activeCache: Map<number, { at: number; rows: ActiveConnection[] }> = new Map();
+  private activeInFlight: Map<number, Promise<ActiveConnection[]>> = new Map();
+  private sessionCache: Map<number, { at: number; rows: ActiveSession[] }> = new Map();
+  private sessionInFlight: Map<number, Promise<ActiveSession[]>> = new Map();
+  private nameCache: Map<number, { at: number; byMac: Map<string, string>; byIp: Map<string, string>; macByIp: Map<string, string> }> = new Map();
+  private readonly ACTIVE_CACHE_MS = 2000;
+  private readonly SESSION_CACHE_MS = 1500;
+  private readonly NAME_CACHE_MS = 10000;
 
   private async restApiCall(
     router: RouterConnection,
@@ -836,7 +929,156 @@ class MikroTikService {
     return raw.replace(/:\d+$/, '').replace(/\/\d+$/, '');
   }
 
-  async getActiveConnections(routerId: number): Promise<ActiveConnection[]> {
+  /**
+   * The full inventory (sessions + names + rates). Shared by every caller
+   * within `maxAgeMs`; concurrent callers await the same read.
+   *
+   * `maxAgeMs: 0` forces a router read for callers that must not see a reused
+   * snapshot (e.g. right after a known write); the default shares the last
+   * read, which is what makes 100 polling portals cost one read instead of 100.
+   */
+  async getActiveConnections(
+    routerId: number,
+    opts: { maxAgeMs?: number } = {}
+  ): Promise<ActiveConnection[]> {
+    const maxAge = opts.maxAgeMs ?? this.ACTIVE_CACHE_MS;
+    const cached = this.activeCache.get(routerId);
+    if (maxAge > 0 && cached && Date.now() - cached.at <= maxAge) return cached.rows;
+
+    const running = this.activeInFlight.get(routerId);
+    if (running) return running;
+
+    const task = this.fetchActiveConnections(routerId)
+      .then((rows) => {
+        this.activeCache.set(routerId, { at: Date.now(), rows });
+        return rows;
+      })
+      .finally(() => this.activeInFlight.delete(routerId));
+    this.activeInFlight.set(routerId, task);
+    return task;
+  }
+
+  /**
+   * Just the active sessions, one small table read. This is what identity
+   * decisions (is this device online? kick the ghost) actually need.
+   */
+  async getActiveSessions(
+    routerId: number,
+    opts: { maxAgeMs?: number } = {}
+  ): Promise<ActiveSession[]> {
+    const maxAge = opts.maxAgeMs ?? this.SESSION_CACHE_MS;
+    const cached = this.sessionCache.get(routerId);
+    if (maxAge > 0 && cached && Date.now() - cached.at <= maxAge) return cached.rows;
+
+    const running = this.sessionInFlight.get(routerId);
+    if (running) return running;
+
+    const task = this.fetchActiveSessions(routerId)
+      .then((rows) => {
+        this.sessionCache.set(routerId, { at: Date.now(), rows });
+        return rows;
+      })
+      .finally(() => this.sessionInFlight.delete(routerId));
+    this.sessionInFlight.set(routerId, task);
+    return task;
+  }
+
+  /** A write just changed the tables: the next reader must not see the old. */
+  invalidateActiveCache(routerId: number): void {
+    this.activeCache.delete(routerId);
+    this.sessionCache.delete(routerId);
+  }
+
+  private async fetchActiveSessions(routerId: number): Promise<ActiveSession[]> {
+    const config = this.routerConfigs.get(routerId);
+    let raw: any[];
+
+    if (config?.useRestApi) {
+      const result = await this.restApiCall(config, 'GET', '/ip/hotspot/active');
+      raw = Array.isArray(result) ? result : [];
+    } else {
+      const client = this.getClient(routerId);
+      try {
+        raw = (await client.write('/ip/hotspot/active/print')) as any[];
+      } catch (err) {
+        console.error(`fetchActiveSessions failed for router ${routerId}:`, (err as Error).message);
+        throw err;
+      }
+    }
+
+    return (Array.isArray(raw) ? raw : [])
+      .filter((conn) => !!conn['.id'])
+      .map((conn) => ({
+        id: String(conn['.id']),
+        mac: String(conn.mac || conn['mac-address'] || '').toLowerCase(),
+        user: String(conn.user || ''),
+        address: String(conn.address || ''),
+        server: String(conn.server || ''),
+        'session-time-left': conn['session-time-left'] ? String(conn['session-time-left']) : undefined,
+      }));
+  }
+
+  /**
+   * Name tables: hotspot host + DHCP lease, keyed by MAC and by IP. Cached
+   * separately and longer than the sessions they decorate, because a device
+   * name does not change every couple of seconds and these are the two big
+   * tables.
+   */
+  private async getNameMaps(routerId: number): Promise<{
+    byMac: Map<string, string>;
+    byIp: Map<string, string>;
+    macByIp: Map<string, string>;
+  }> {
+    const cached = this.nameCache.get(routerId);
+    if (cached && Date.now() - cached.at <= this.NAME_CACHE_MS) return cached;
+
+    const config = this.routerConfigs.get(routerId);
+    let hotspotHosts: any[] = [];
+    let dhcpLeases: any[] = [];
+    await Promise.all([
+      (async () => {
+        try {
+          if (config?.useRestApi) {
+            const result = await this.restApiCall(config, 'GET', '/ip/hotspot/host');
+            hotspotHosts = Array.isArray(result) ? result : [];
+          } else {
+            const client = this.getClient(routerId);
+            hotspotHosts = await client.write('/ip/hotspot/host/print') as any[];
+          }
+        } catch (err) {
+          console.log(`Hotspot host query failed for router ${routerId}, continuing without host data`);
+        }
+      })(),
+      (async () => {
+        try {
+          dhcpLeases = await this.getDhcpLeases(routerId);
+        } catch (err) {
+          console.log(`DHCP lease query failed for router ${routerId}, continuing without lease data`);
+        }
+      })(),
+    ]);
+
+    const byMac = new Map<string, string>();
+    const byIp = new Map<string, string>();
+    const macByIp = new Map<string, string>();
+    const addSource = (rawMac: any, rawIp: any, rawName: any): void => {
+      const mac = String(rawMac || '').toLowerCase();
+      const ip = this.normalizeIp(String(rawIp || ''));
+      const name = String(rawName || '').trim();
+      if (mac && ip && !macByIp.has(ip)) macByIp.set(ip, mac);
+      if (!name) return;
+      if (mac && !byMac.has(mac)) byMac.set(mac, name);
+      if (ip && !byIp.has(ip)) byIp.set(ip, name);
+    };
+    for (const host of hotspotHosts) addSource(host['mac-address'], host.address, host['host-name']);
+    for (const lease of dhcpLeases) addSource(lease['mac-address'], lease.address, lease['host-name']);
+
+    const entry = { at: Date.now(), byMac, byIp, macByIp };
+    this.nameCache.set(routerId, entry);
+    return entry;
+  }
+
+  private async fetchActiveConnections(routerId: number): Promise<ActiveConnection[]> {
     const config = this.routerConfigs.get(routerId);
     let connections: any[];
 
@@ -863,31 +1105,6 @@ class MikroTikService {
       }
     }
 
-    let hotspotHosts: any[] = [];
-    let dhcpLeases: any[] = [];
-    await Promise.all([
-      (async () => {
-        try {
-          if (config?.useRestApi) {
-            const result = await this.restApiCall(config, 'GET', '/ip/hotspot/host');
-            hotspotHosts = Array.isArray(result) ? result : [];
-          } else {
-            const client = this.getClient(routerId);
-            hotspotHosts = await client.write('/ip/hotspot/host/print') as any[];
-          }
-        } catch (err) {
-          console.log(`Hotspot host query failed for router ${routerId}, continuing without host data`);
-        }
-      })(),
-      (async () => {
-        try {
-          dhcpLeases = await this.getDhcpLeases(routerId);
-        } catch (err) {
-          console.log(`DHCP lease query failed for router ${routerId}, continuing without lease data`);
-        }
-      })(),
-    ]);
-
     // Hostname comes from the DHCP lease / hotspot-host `host-name` field (the
     // name the client itself sent). We deliberately do NOT use `comment` - a
     // lease comment is often a rate/tag like "10m,1,1,TEST1", not a device name.
@@ -896,20 +1113,9 @@ class MikroTikService {
     // Collect every known host name (from DHCP leases and the hotspot host
     // table) keyed by MAC *and* IP. Keeping only the FIRST name-bearing entry
     // means duplicate/older leases without a name can't shadow a good one.
-    const nameByMac = new Map<string, string>();
-    const nameByIp = new Map<string, string>();
-    const macByIp = new Map<string, string>();
-    const addSource = (rawMac: any, rawIp: any, rawName: any): void => {
-      const mac = String(rawMac || '').toLowerCase();
-      const ip = this.normalizeIp(String(rawIp || ''));
-      const name = String(rawName || '').trim();
-      if (mac && ip && !macByIp.has(ip)) macByIp.set(ip, mac);
-      if (!name) return;
-      if (mac && !nameByMac.has(mac)) nameByMac.set(mac, name);
-      if (ip && !nameByIp.has(ip)) nameByIp.set(ip, name);
-    };
-    for (const host of hotspotHosts) addSource(host['mac-address'], host.address, host['host-name']);
-    for (const lease of dhcpLeases) addSource(lease['mac-address'], lease.address, lease['host-name']);
+    // The maps themselves are cached: reading those two tables per request was
+    // 90% of the cost of an inventory and a device does not rename itself.
+    const { byMac: nameByMac, byIp: nameByIp, macByIp } = await this.getNameMaps(routerId);
 
     const now = Date.now();
     const currentIds = new Set<string>();
@@ -1038,10 +1244,24 @@ class MikroTikService {
   /**
    * Disconnect a live hotspot session matching the given MAC and/or username.
    * Used before a roam-restore so `shared-users=1` does not reject the new login.
+   *
+   * `exceptMac` is the device we are restoring RIGHT NOW. A restore often
+   * arrives when the phone has already reconnected on its new MAC (portal
+   * reload, retry, a second attempt 3s later): kicking by username then dropped
+   * the session that had just been granted, the phone lost internet, stayed in
+   * the captive portal and the panel tried again — a kick/login loop that
+   * looked like "restore takes forever" and "time came back but there was no
+   * internet".
+   *
+   * `sessions` lets the caller pass the snapshot it already read.
    */
-  async kickActiveSession(routerId: number, opts: { mac?: string; username?: string }): Promise<boolean> {
-    const connections = await this.getActiveConnections(routerId);
+  async kickActiveSession(
+    routerId: number,
+    opts: { mac?: string; username?: string; exceptMac?: string; sessions?: ActiveSession[] },
+  ): Promise<boolean> {
+    const sessions = opts.sessions || await this.getActiveSessions(routerId);
     const mac = (opts.mac || '').toLowerCase();
+    const exceptMac = (opts.exceptMac || '').toLowerCase();
     const username = opts.username || '';
     let removed = 0;
 
@@ -1050,16 +1270,17 @@ class MikroTikService {
     // idle-timeout has not aged out yet), and a single surviving session with
     // this username makes RouterOS refuse the new login - which is exactly how
     // a roaming phone ends up stuck in the captive portal.
-    for (const conn of Array.isArray(connections) ? connections : []) {
+    for (const conn of Array.isArray(sessions) ? sessions : []) {
       const connMac = String(conn.mac || '').toLowerCase();
       const connUser = String(conn.user || '');
+      if (exceptMac && connMac === exceptMac) continue;
       // Case-insensitive on the username: the router keeps `ec9a0c150b4f`
       // while the panel stores `EC9A0C150B4F`, and an exact compare silently
       // left that device online after its time ran out.
       if ((mac && connMac === mac) ||
           (username && connUser.toLowerCase() === username.toLowerCase())) {
         try {
-          await this.removeActiveConnection(routerId, conn['.id']);
+          await this.removeActiveConnection(routerId, conn.id, { keepCache: true });
           removed++;
           console.log(`kickActiveSession: removed ${connUser || connMac} on router ${routerId}`);
         } catch (err) {
@@ -1069,6 +1290,7 @@ class MikroTikService {
         }
       }
     }
+    if (removed > 0) this.invalidateActiveCache(routerId);
     return removed > 0;
   }
 
@@ -1089,17 +1311,23 @@ class MikroTikService {
     return `${value} ${unit}`;
   }
 
-  async removeActiveConnection(routerId: number, activeId: string): Promise<void> {
+  async removeActiveConnection(
+    routerId: number,
+    activeId: string,
+    opts: { keepCache?: boolean } = {}
+  ): Promise<void> {
     const config = this.routerConfigs.get(routerId);
 
     if (config?.useRestApi) {
       await this.restApiCall(config, 'DELETE', `/ip/hotspot/active/${activeId}`);
+      if (!opts.keepCache) this.invalidateActiveCache(routerId);
       return;
     }
 
     const client = this.getClient(routerId);
     try {
       await client.write('/ip/hotspot/active/remove', ['=.id=' + activeId]);
+      if (!opts.keepCache) this.invalidateActiveCache(routerId);
     } catch (err) {
       console.error(`removeActiveConnection failed for router ${routerId}:`, (err as Error).message);
       throw err;
@@ -1293,6 +1521,11 @@ class MikroTikService {
     }
   }
 
+  /** DHCP networks: the gateway + DNS handed to clients of one subnet. */
+  async getDhcpNetworks(routerId: number): Promise<any[]> {
+    return this.genericList(routerId, '/ip/dhcp-server/network', '/ip/dhcp-server/network/print');
+  }
+
   async createDhcpLease(routerId: number, data: any): Promise<any> {
     const config = this.routerConfigs.get(routerId);
 
@@ -1411,21 +1644,275 @@ class MikroTikService {
     }
   }
 
-  async deleteHotspotServer(routerId: number, serverId: string): Promise<void> {
+  /**
+   * Remove a hotspot server. `purge` lists the teardown groups (see
+   * getHotspotTeardown) whose objects go with it - the server is always
+   * removed first so its dependants are no longer in use. Objects the router
+   * refuses to drop are reported back instead of thrown, so a locked pool can
+   * never leave the operator with a half-deleted server and no summary.
+   */
+  async deleteHotspotServer(
+    routerId: number,
+    serverId: string,
+    purge: HotspotTeardownKey[] = [],
+  ): Promise<HotspotTeardownResult> {
     const config = this.routerConfigs.get(routerId);
+    // Read first so the summary can name the server and list what stays behind.
+    const plan = await this.getHotspotTeardown(routerId, serverId).catch(() => null);
 
     if (config?.useRestApi) {
       await this.restApiCall(config, 'DELETE', `/ip/hotspot/${serverId}`);
-      return;
+    } else {
+      const client = this.getClient(routerId);
+      try {
+        await client.write(['/ip/hotspot/remove', `.id=${serverId}`]);
+      } catch (err) {
+        console.error(`deleteHotspotServer failed for router ${routerId}:`, (err as Error).message);
+        throw err;
+      }
     }
 
-    const client = this.getClient(routerId);
-    try {
-      await client.write(['/ip/hotspot/remove', `.id=${serverId}`]);
-    } catch (err) {
-      console.error(`deleteHotspotServer failed for router ${routerId}:`, (err as Error).message);
-      throw err;
+    const result: HotspotTeardownResult = {
+      deleted: [plan ? `hotspot server ${plan.server.name}` : `hotspot server ${serverId}`],
+      skipped: [],
+      failed: [],
+    };
+    if (!plan) return result;
+
+    const menu: Record<HotspotTeardownKey, [string, string]> = {
+      users: ['/ip/hotspot/user', '/ip/hotspot/user/remove'],
+      userProfile: ['/ip/hotspot/user/profile', '/ip/hotspot/user/profile/remove'],
+      profile: ['/ip/hotspot/profile', '/ip/hotspot/profile/remove'],
+      dhcpLeases: ['/ip/dhcp-server/lease', '/ip/dhcp-server/lease/remove'],
+      dhcpServer: ['/ip/dhcp-server', '/ip/dhcp-server/remove'],
+      dhcpNetwork: ['/ip/dhcp-server/network', '/ip/dhcp-server/network/remove'],
+      pool: ['/ip/pool', '/ip/pool/remove'],
+      address: ['/ip/address', '/ip/address/remove'],
+      vlan: ['/interface/vlan', '/interface/vlan/remove'],
+    };
+    const wanted = new Set(purge);
+
+    for (const key of HOTSPOT_TEARDOWN_ORDER) {
+      if (!wanted.has(key)) continue;
+      const group = plan.groups.find((g) => g.key === key);
+      if (!group || !group.items.length) continue;
+      if (!group.removable) {
+        result.skipped.push({ group: key, label: group.title, reason: group.blockedReason || 'still in use' });
+        continue;
+      }
+      const [restPath, apiPath] = menu[key];
+      for (const item of group.items) {
+        try {
+          await this.genericDelete(routerId, restPath, apiPath, item.id);
+          result.deleted.push(`${group.title}: ${item.label}`);
+        } catch (err: any) {
+          result.failed.push({ group: key, label: item.label, error: String((err && err.message) || err) });
+        }
+      }
     }
+
+    return result;
+  }
+
+  /**
+   * What the Hotspot Setup wizard left on the router for one server, grouped so
+   * the delete dialog can offer each part separately. Read only - nothing is
+   * removed here.
+   */
+  async getHotspotTeardown(routerId: number, serverId: string): Promise<HotspotTeardownPlan> {
+    const servers = await this.getHotspotServers(routerId).catch(() => [] as any[]);
+    const server = (Array.isArray(servers) ? servers : []).find((s: any) => String(s['.id']) === String(serverId));
+    if (!server) throw new Error(`Hotspot server '${serverId}' was not found on the router`);
+
+    const iface = String(server.interface || '');
+    const serverName = String(server.name || '');
+    const profileName = String(server.profile || '');
+    const poolName = String(server.pool || server['address-pool'] || (iface ? `hs-pool-${iface}` : ''));
+    // The setup wizard names everything after the interface it runs on.
+    const userProfileName = iface ? `hsuser-${iface}` : '';
+    const dhcpName = iface ? `dhcp-${iface}` : '';
+
+    const others = (Array.isArray(servers) ? servers : []).filter((s: any) => String(s['.id']) !== String(serverId));
+    const sharing = iface ? others.filter((s: any) => String(s.interface || '') === iface) : [];
+    const interfaceBusy = sharing.length
+      ? `interface ${iface} is still used by ${sharing.map((s: any) => s.name).join(', ')}`
+      : '';
+
+    // A bare router has no leases, no VLAN package, sometimes no pool at all;
+    // a missing menu must not hide the other objects from the preview.
+    const [pools, dhcpServers, leases, networks, addresses, profiles, users, userProfiles, vlans] = await Promise.all([
+      this.getAddressPools(routerId).catch(() => [] as any[]),
+      this.getDhcpServers(routerId).catch(() => [] as any[]),
+      this.getDhcpLeases(routerId).catch(() => [] as any[]),
+      this.getDhcpNetworks(routerId).catch(() => [] as any[]),
+      this.addressRows(routerId, 'ip').catch(() => [] as any[]),
+      this.getHotspotProfiles(routerId).catch(() => [] as any[]),
+      this.getHotspotUsers(routerId).catch(() => [] as any[]),
+      this.getUserProfiles(routerId).catch(() => [] as any[]),
+      this.getVlans(routerId).catch(() => [] as any[]),
+    ]);
+
+    const ifaceAddresses = (addresses as any[]).filter((a: any) => iface && String(a.interface || '') === iface);
+    const poolRows = (pools as any[]).filter(
+      (p: any) => p.name && (p.name === poolName || (iface && p.name === `hs-pool-${iface}`)),
+    );
+    // The interface can carry the management IP as well, so only the address
+    // setup added (comment 'Hotspot') or one inside the setup pool is offered.
+    const poolStarts = poolRows
+      .flatMap((row: any) => String(row.ranges || '').split(','))
+      .map((range: string) => range.split('-')[0].trim())
+      .filter(Boolean);
+    const inNetwork = (cidr: string, ip: string) => {
+      const prefix = String(cidr).split('/')[1];
+      const net = this.networkAddress(cidr);
+      return !!prefix && !!net && this.networkAddress(`${ip}/${prefix}`) === net;
+    };
+    const setupAddresses = ifaceAddresses.filter(
+      (a: any) =>
+        String(a.comment || '') === 'Hotspot' || poolStarts.some((start: string) => inNetwork(String(a.address || ''), start)),
+    );
+    const networkAddrs = new Set(
+      setupAddresses.map((a: any) => this.networkAddress(String(a.address || ''))).filter(Boolean),
+    );
+
+    const ids = (rows: any[]) => new Set(rows.map((row: any) => String(row['.id'] || '')));
+    const dhcpRows = (dhcpServers as any[]).filter(
+      (d: any) => (dhcpName && d.name === dhcpName) || (iface && String(d.interface || '') === iface),
+    );
+    const profileRows = (profiles as any[]).filter((p: any) => profileName && p.name === profileName);
+    const userProfileRows = (userProfiles as any[]).filter((p: any) => userProfileName && p.name === userProfileName);
+    const userRows = (users as any[]).filter(
+      (u: any) =>
+        (userProfileName && String(u.profile || '') === userProfileName) ||
+        (String(u.comment || '') === 'Hotspot Admin' &&
+          (!u.profile || String(u.profile) === userProfileName) &&
+          (!u.server || String(u.server) === serverName)),
+    );
+
+    // Anything outside this plan that still points at the pool/profile keeps it.
+    const dhcpIds = ids(dhcpRows);
+    const profileIds = ids(profileRows);
+    const userRowIds = ids(userRows);
+    const poolRefs: { what: string; ref: string }[] = [
+      ...others.map((s: any) => ({ what: `hotspot server ${s.name}`, ref: String(s.pool || s['address-pool'] || '') })),
+      ...(dhcpServers as any[])
+        .filter((d: any) => !dhcpIds.has(String(d['.id'] || '')))
+        .map((d: any) => ({ what: `DHCP server ${d.name}`, ref: String(d.pool || d['address-pool'] || '') })),
+      ...(profiles as any[])
+        .filter((p: any) => !profileIds.has(String(p['.id'] || '')))
+        .map((p: any) => ({ what: `profile ${p.name}`, ref: String(p.pool || p['address-pool'] || '') })),
+    ];
+    const poolBlocked = (row: any) => {
+      const ref = poolRefs.find((entry) => entry.ref && entry.ref === String(row.name));
+      return ref ? `pool still used by ${ref.what}` : '';
+    };
+
+    const profileRef = others.find((s: any) => profileName && String(s.profile || '') === profileName);
+    const strayUser = (users as any[]).find(
+      (u: any) => !userRowIds.has(String(u['.id'] || '')) && userProfileName && String(u.profile || '') === userProfileName,
+    );
+
+    const group = (
+      key: HotspotTeardownKey,
+      title: string,
+      detail: string,
+      rows: any[],
+      label: (row: any) => string,
+      blockedReason = '',
+    ): HotspotTeardownGroup => {
+      const items = (Array.isArray(rows) ? rows : [])
+        .map((row: any) => ({ id: String(row['.id'] || ''), label: label(row) }))
+        .filter((item) => item.id);
+      return {
+        key,
+        title,
+        detail,
+        items,
+        removable: items.length > 0 && !blockedReason,
+        ...(blockedReason ? { blockedReason } : {}),
+      };
+    };
+
+    return {
+      server: { id: String(server['.id']), name: serverName, interface: iface, profile: profileName, pool: poolName },
+      groups: [
+        group(
+          'users',
+          'Hotspot users',
+          userProfileName ? `Users on profile ${userProfileName}` : 'Users created by setup',
+          userRows,
+          (u: any) => `${u.name}${u.comment ? ` - ${u.comment}` : ''}`,
+        ),
+        group(
+          'userProfile',
+          'User profile',
+          userProfileName || '-',
+          userProfileRows,
+          (p: any) => `${p.name}${p['rate-limit'] ? ` (rate ${p['rate-limit']})` : ''}`,
+          strayUser ? `profile still used by user ${strayUser.name}` : '',
+        ),
+        group(
+          'profile',
+          'Server profile',
+          profileName || '-',
+          profileRows,
+          (p: any) => `${p.name}${p['dns-name'] ? ` (dns ${p['dns-name']})` : ''}`,
+          profileRef ? `profile still used by hotspot server ${profileRef.name}` : '',
+        ),
+        group(
+          'dhcpLeases',
+          'DHCP leases',
+          dhcpName ? `Leases handed out by ${dhcpName}` : 'Leases on this interface',
+          (leases as any[]).filter(
+            (l: any) => (dhcpName && String(l.server || '') === dhcpName) || (iface && String(l.interface || '') === iface),
+          ),
+          (l: any) =>
+            `${l.address || l['mac-address'] || '-'}${
+              l.hostname || l['host-name'] ? ` (${l.hostname || l['host-name']})` : ''
+            }`,
+        ),
+        group(
+          'dhcpServer',
+          'DHCP server',
+          dhcpName || '-',
+          dhcpRows,
+          (d: any) => `${d.name} on ${d.interface || '-'}`,
+          interfaceBusy,
+        ),
+        group(
+          'dhcpNetwork',
+          'DHCP network',
+          [...networkAddrs].join(', ') || '-',
+          (networks as any[]).filter((n: any) => networkAddrs.has(String(n.address || ''))),
+          (n: any) => `${n.address} gateway ${n.gateway || '-'}`,
+          interfaceBusy,
+        ),
+        group(
+          'pool',
+          'Address pool',
+          poolName || '-',
+          poolRows,
+          (p: any) => `${p.name} ${p.ranges || ''}`.trim(),
+          poolRows.map(poolBlocked).find(Boolean) || interfaceBusy,
+        ),
+        group(
+          'address',
+          'IP address',
+          iface || '-',
+          setupAddresses,
+          (a: any) => `${a.address} on ${a.interface}${a.comment ? ` (${a.comment})` : ''}`,
+          interfaceBusy,
+        ),
+        group(
+          'vlan',
+          'VLAN interface',
+          iface || '-',
+          (vlans as any[]).filter((v: any) => iface && String(v.name || '') === iface),
+          (v: any) => `${v.name}${v['vlan-id'] ? ` (vlan ${v['vlan-id']})` : ''}`,
+          interfaceBusy,
+        ),
+      ],
+    };
   }
 
   /**
@@ -1577,6 +2064,19 @@ class MikroTikService {
       throw new Error(`Invalid network mask /${prefix} on '${input}' - a hotspot needs a usable subnet (/8 to /30)`);
     }
     return `${match[1]}/${prefix}`;
+  }
+
+  /** 10.0.100.1/24 -> 10.0.100.0/24, the address a DHCP network row carries. */
+  private networkAddress(value: string): string {
+    const match = String(value || '').trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/);
+    if (!match) return '';
+    const prefix = parseInt(match[2], 10);
+    const octets = match[1].split('.').map(Number);
+    if (octets.some((o) => o > 255) || prefix < 1 || prefix > 32) return '';
+    const mask = (~0 << (32 - prefix)) >>> 0;
+    const ip = ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
+    const net = (ip & mask) >>> 0;
+    return `${(net >> 24) & 0xFF}.${(net >> 16) & 0xFF}.${(net >> 8) & 0xFF}.${net & 0xFF}/${prefix}`;
   }
 
   async setupHotspot(routerId: number, config: {

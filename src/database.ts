@@ -1042,6 +1042,14 @@ export function initializeDatabase(): void {
   if (!hotspotUserCols.some((c: any) => c.name === 'paused')) {
     db.exec("ALTER TABLE hotspot_users ADD COLUMN paused INTEGER NOT NULL DEFAULT 0");
   }
+  // Distinguishes a freeze the BACKGROUND sync applied (the device simply
+  // dropped off the router) from one the customer asked for. Only an
+  // auto-pause is resumed automatically when the same device comes back, so a
+  // customer who walked away never lands on a "paused" panel asking them to
+  // tap RESUME before their time runs again.
+  if (!hotspotUserCols.some((c: any) => c.name === 'paused_auto')) {
+    db.exec("ALTER TABLE hotspot_users ADD COLUMN paused_auto INTEGER NOT NULL DEFAULT 0");
+  }
   // One-shot expired grace: marks when the 60s "reach the portal" grace was
   // granted for the CURRENT expiry cycle, so re-auth/refresh cannot farm free
   // time. A top-up pushes expiry_at past this stamp, re-arming the next cycle.

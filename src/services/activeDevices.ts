@@ -310,7 +310,7 @@ function validateHostname(value: any): string {
   return value.trim();
 }
 
-function findDeviceAccount(device: any): any {
+export function findDeviceAccount(device: any): any {
   const db = getDb();
   const mac = deviceMacKey(device.mac_address);
   const alias = mac ? db.prepare(

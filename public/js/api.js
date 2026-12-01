@@ -175,8 +175,13 @@ class ApiClient {
     return this.put(`/hotspot/router/${routerId}/server/${serverId}`, data);
   }
 
-  async deleteHotspotServer(routerId, serverId) {
-    return this.delete(`/hotspot/router/${routerId}/server/${serverId}`);
+  async deleteHotspotServer(routerId, serverId, purge) {
+    const query = Array.isArray(purge) && purge.length ? `?purge=${encodeURIComponent(purge.join(','))}` : '';
+    return this.delete(`/hotspot/router/${routerId}/server/${serverId}${query}`);
+  }
+
+  async getHotspotTeardown(routerId, serverId) {
+    return this.get(`/hotspot/router/${routerId}/server/${serverId}/teardown`);
   }
 
   async setupHotspot(routerId, data) {
@@ -213,6 +218,18 @@ class ApiClient {
 
   async deleteDeviceSession(routerId, sessionId) {
     return this.delete(`/hotspot/router/${routerId}/sessions/${sessionId}`);
+  }
+
+  // RADIUS > Devices: one row per physical device. The panel folds the MAC
+  // chain of a randomised MAC into the permanent portal token.
+  async getRadiusDevices(routerId) {
+    return this.get(`/hotspot/router/${routerId}/radius-devices`);
+  }
+
+  // One device screen: live row, sessions (including the MACs left behind),
+  // MAC history, account flags and RADIUS accounting.
+  async getRadiusDeviceDetail(routerId, key) {
+    return this.get(`/hotspot/router/${routerId}/radius-devices/${encodeURIComponent(key)}`);
   }
 
   async getHotspotCookie(routerId) {

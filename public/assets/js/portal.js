@@ -331,6 +331,14 @@ function syncSessionTime() {
 		.then(function(r) { return r.json(); })
 		.then(function(data) {
 			if (data && data.paused && data.remainingSeconds > 0) {
+				// Auto-paused by the background sync (the device merely dropped
+				// off the router) - resume it, the customer never asked to pause.
+				// Without a token we cannot unbind the account, so keep the
+				// manual RESUME panel as the fallback.
+				if (data.pausedAuto && juanFiSessionAvailable() && window.JuanFiSession.getToken()) {
+					tryRoamingRestore(data);
+					return;
+				}
 				showPausedState(data.remainingSeconds);
 				return;
 			}
@@ -388,6 +396,11 @@ function checkSessionState() {
 		.then(function(r) { return r.json(); })
 		.then(function(data) {
 			if (data && data.paused && data.remainingSeconds > 0) {
+				if (data.pausedAuto && juanFiSessionAvailable() && window.JuanFiSession.getToken()) {
+					// Frozen by the offline sweep, not by the customer: restore it.
+					tryRoamingRestore(data);
+					return;
+				}
 				showPausedState(data.remainingSeconds);
 				if (!tokenBound) {
 					tokenBound = true;

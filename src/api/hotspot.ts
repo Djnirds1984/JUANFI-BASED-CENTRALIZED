@@ -1,9 +1,10 @@
 import { Router, Request, Response } from 'express';
 import { getDb } from '../database';
-import { mikroTikService } from '../services/mikrotik';
+import { mikroTikService, HotspotTeardownKey, HOTSPOT_TEARDOWN_ORDER } from '../services/mikrotik';
 import { syncActiveDevices, listActiveDevices, deleteActiveDevice, updateActiveDevice,
   createActiveDevice, setActiveDeviceAccess, addActiveDeviceTime, DeviceError } from '../services/activeDevices';
 import { syncSessionsWithDevices, listSessions, deleteSession } from '../services/deviceSessions';
+import { listRadiusDevices, getRadiusDeviceDetail } from '../services/radiusDevices';
 import { authMiddleware } from '../middleware/auth';
 
 const router = Router();
@@ -328,6 +329,31 @@ router.get('/router/:routerId/devices', async (req: Request, res: Response) => {
   }
 });
 
+// RADIUS > Devices: the same device table folded into one row per physical
+// device, grouped by the permanent portal token (RADIUS page).
+router.get('/router/:routerId/radius-devices', (req: Request, res: Response) => {
+  try {
+    res.json(listRadiusDevices(parseInt(req.params.routerId, 10) || 1));
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// One device screen: live row, session chain (including the MACs left behind
+// by a randomised MAC), MAC history, account flags and RADIUS accounting.
+router.get('/router/:routerId/radius-devices/:key', (req: Request, res: Response) => {
+  try {
+    const detail = getRadiusDeviceDetail(parseInt(req.params.routerId, 10) || 1, req.params.key);
+    if (!detail) {
+      res.status(404).json({ error: 'Device not found' });
+      return;
+    }
+    res.json(detail);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 router.post('/router/:routerId/devices', (req: Request, res: Response) => {
   try {
     const device = createActiveDevice(Number(req.params.routerId), req.body);
@@ -598,6 +624,25 @@ router.put('/router/:routerId/server/:serverId', async (req: Request, res: Respo
   }
 });
 
+// What the Hotspot Setup wizard left on the router for this server, so the
+// delete dialog can offer each part separately.
+router.get('/router/:routerId/server/:serverId/teardown', async (req: Request, res: Response) => {
+  try {
+    const routerId = parseInt(req.params.routerId);
+    const serverId = req.params.serverId;
+
+    if (!mikroTikService.isConnected(routerId)) {
+      res.status(400).json({ error: 'Router is not connected' });
+      return;
+    }
+
+    const plan = await mikroTikService.getHotspotTeardown(routerId, serverId);
+    res.json(plan);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 router.delete('/router/:routerId/server/:serverId', async (req: Request, res: Response) => {
   try {
     const routerId = parseInt(req.params.routerId);
@@ -608,8 +653,15 @@ router.delete('/router/:routerId/server/:serverId', async (req: Request, res: Re
       return;
     }
 
-    await mikroTikService.deleteHotspotServer(routerId, serverId);
-    res.json({ message: 'Hotspot server deleted successfully' });
+    // ?purge=pool,dhcpServer,... - only the groups the operator ticked.
+    const allowed = new Set<string>(HOTSPOT_TEARDOWN_ORDER);
+    const purge = String(req.query.purge || '')
+      .split(',')
+      .map((key) => key.trim())
+      .filter((key) => allowed.has(key)) as HotspotTeardownKey[];
+
+    const result = await mikroTikService.deleteHotspotServer(routerId, serverId, purge);
+    res.json({ message: 'Hotspot server deleted successfully', data: result });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }

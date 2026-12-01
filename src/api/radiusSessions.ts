@@ -4,6 +4,7 @@ import { sendDisconnectRequest, sendCoASessionTimeout } from '../services/radius
 import { mikroTikService } from '../services/mikrotik';
 import { mikrotikTimeToSeconds } from '../services/deviceSessions';
 import { authMiddleware } from '../middleware/auth';
+import { macForVoucherUser, recordVoucherUse } from '../services/voucherUsage';
 
 const router = Router();
 
@@ -295,6 +296,9 @@ router.post('/router/:routerId/:sessionId/apply-voucher', async (req: Request, r
     }
 
     db.prepare("UPDATE vouchers SET is_used = 1, used_at = datetime('now') WHERE id = ?").run(voucher.id);
+    // A RADIUS session carries no Calling-Station-Id, so the phone is taken from
+    // the device mirror for the login this voucher was applied to.
+    recordVoucherUse(db, voucher.id, macForVoucherUser(db, routerId, String(session.username)));
 
     res.json({
       message: `Added ${minutes} min from voucher ${voucher.code} to ${result.user.username}`,

@@ -751,6 +751,36 @@ router.get('/devices/:id/ping', async (req: Request, res: Response) => {
  * the next config pull will apply.
  */
 
+/*
+ * Every AirCoins vendo at a glance, for the card view of the sub-vendo page.
+ *
+ * The money and the customers are held per machine by the panel, so a screen
+ * that draws one card per machine would otherwise ask /devices/:id/aircoins
+ * once per card just to paint the list. The whole device record travels too,
+ * because the same rows feed the Edit and Delete buttons.
+ */
+router.get('/aircoins/overview', (_req: Request, res: Response) => {
+  try {
+    const devices = loadDevices()
+      .filter((device) => firmwareTypeOf(device) === 'aircoins')
+      .map((device) => {
+        const settings = getSettings(device.id);
+        const status = getStatus(device.id);
+        return {
+          ...device,
+          online: statusIsOnline(status, settings.pollSeconds),
+          lastSeen: status ? status.lastSeen || null : null,
+          firmwareVersion: status ? status.firmwareVersion || '' : '',
+          summary: vendoLiveSummary(device.id),
+        };
+      });
+    res.json({ devices });
+  } catch (error: any) {
+    console.error('AirCoins overview error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // Machines sitting on their setup access point, waiting for a human to say yes.
 router.get('/aircoins/claims', (_req: Request, res: Response) => {
   res.json({ claims: loadClaims().filter((claim) => claim.status === 'pending') });

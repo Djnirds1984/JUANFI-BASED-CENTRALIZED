@@ -141,6 +141,11 @@ export function initializeDatabase(): void {
       price REAL NOT NULL DEFAULT 0,
       is_used INTEGER NOT NULL DEFAULT 0,
       used_at TEXT,
+      -- Who burned the code: the device MAC (AA:BB:..) and the name the shop
+      -- knows it by. Without this a used voucher is only a code, and a customer
+      -- whose time ran out cannot be told apart from any other phone.
+      used_mac TEXT NOT NULL DEFAULT '',
+      used_hostname TEXT NOT NULL DEFAULT '',
       expires_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (router_id) REFERENCES routers(id) ON DELETE CASCADE
@@ -444,6 +449,11 @@ export function initializeDatabase(): void {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       mac TEXT NOT NULL,
       router_id INTEGER NOT NULL DEFAULT 0,
+      -- The lease the portal last reported for this browser. A MAC says who the
+      -- customer is, not where in the shop they are: the lease is what maps the
+      -- chat onto the sub-vendo (VLAN / DHCP network) that serves them.
+      client_ip TEXT NOT NULL DEFAULT '',
+      client_ip_at TEXT,
       last_message_at TEXT,
       last_preview TEXT NOT NULL DEFAULT '',
       unread_admin INTEGER NOT NULL DEFAULT 0,
@@ -689,6 +699,12 @@ export function initializeDatabase(): void {
       default_minutes INTEGER NOT NULL DEFAULT 60,
       admin_password_hash TEXT NOT NULL DEFAULT '',
       pause_on_admin INTEGER NOT NULL DEFAULT 1,
+      -- A coin acceptor on the PC drops pulses into the agent, which forwards
+      -- them here. coin_value is what one pulse is worth; coin_minutes is the
+      -- minutes bought per peso and 0 means "derive it from rate_list", so a shop
+      -- that never touches these still gets the linear rate off its price list.
+      coin_value REAL NOT NULL DEFAULT 1,
+      coin_minutes INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (router_id) REFERENCES routers(id) ON DELETE CASCADE
     );
@@ -714,6 +730,10 @@ export function initializeDatabase(): void {
       running INTEGER NOT NULL DEFAULT 0,
       agent_version TEXT NOT NULL DEFAULT '',
       boot_id TEXT NOT NULL DEFAULT '',
+      -- The highest coin sequence the panel has counted for this machine, so an
+      -- agent that kept the pulses through a network outage can replay them and a
+      -- retry of an already-counted coin is a no-op.
+      last_coin_seq INTEGER NOT NULL DEFAULT 0,
       last_seen TEXT,
       unlocked_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -756,6 +776,20 @@ export function initializeDatabase(): void {
 
     CREATE INDEX IF NOT EXISTS idx_cafe_sessions_machine ON cafe_sessions(machine_id, created_at);
   `);
+
+  // The coin slot arrived after the pisonet page did, so an existing box has the
+  // columns added instead of its tables recreated.
+  const cafeSettingsColumns = db.prepare("PRAGMA table_info('cafe_settings')").all() as any[];
+  if (!cafeSettingsColumns.some((c: any) => c.name === 'coin_value')) {
+    db.exec('ALTER TABLE cafe_settings ADD COLUMN coin_value REAL NOT NULL DEFAULT 1');
+  }
+  if (!cafeSettingsColumns.some((c: any) => c.name === 'coin_minutes')) {
+    db.exec('ALTER TABLE cafe_settings ADD COLUMN coin_minutes INTEGER NOT NULL DEFAULT 0');
+  }
+  const cafeMachineColumns = db.prepare("PRAGMA table_info('cafe_machines')").all() as any[];
+  if (!cafeMachineColumns.some((c: any) => c.name === 'last_coin_seq')) {
+    db.exec('ALTER TABLE cafe_machines ADD COLUMN last_coin_seq INTEGER NOT NULL DEFAULT 0');
+  }
 
   const columns = db.prepare("PRAGMA table_info('routers')").all() as any[];
   if (!columns.some((c: any) => c.name === 'use_rest_api')) {
@@ -1021,6 +1055,25 @@ export function initializeDatabase(): void {
   }
   if (!voucherCols2.some((c: any) => c.name === 'price')) {
     db.exec("ALTER TABLE vouchers ADD COLUMN price REAL NOT NULL DEFAULT 0");
+  }
+  // Old databases have used codes with no idea which phone burned them; the
+  // columns are added empty and the panel falls back to the device mirror.
+  if (!voucherCols2.some((c: any) => c.name === 'used_mac')) {
+    db.exec("ALTER TABLE vouchers ADD COLUMN used_mac TEXT NOT NULL DEFAULT ''");
+  }
+  if (!voucherCols2.some((c: any) => c.name === 'used_hostname')) {
+    db.exec("ALTER TABLE vouchers ADD COLUMN used_hostname TEXT NOT NULL DEFAULT ''");
+  }
+
+  // Chat threads created before the panel could see WHERE a customer is have no
+  // lease: older databases get the columns, their rows stay empty until the
+  // portal polls again or the device mirror supplies the address.
+  const chatThreadCols = db.prepare("PRAGMA table_info('chat_threads')").all() as any[];
+  if (!chatThreadCols.some((c: any) => c.name === 'client_ip')) {
+    db.exec("ALTER TABLE chat_threads ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''");
+  }
+  if (!chatThreadCols.some((c: any) => c.name === 'client_ip_at')) {
+    db.exec('ALTER TABLE chat_threads ADD COLUMN client_ip_at TEXT');
   }
 
   const allFiles = listHotspotFiles();

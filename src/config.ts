@@ -73,4 +73,12 @@ export const config = {
   // ends). One-shot per expiry cycle — re-auth/refresh is rejected until a
   // top-up re-arms it. Set RADIUS_EXPIRED_GRACE_SEC=0 to reject outright.
   radiusExpiredGraceSec: Math.max(0, parseInt(process.env.RADIUS_EXPIRED_GRACE_SEC || '60', 10) || 0),
+  // How long a session must stay missing from the router's active table before
+  // the 5s sync auto-pauses (freezes) it. A single missed poll means a roam,
+  // a re-auth or a partial active-table read, NOT a disconnect - pausing on
+  // the first miss kicked customers who were still associated to the SSID.
+  // Set AUTO_PAUSE_OFFLINE_GRACE_SEC=0 for the old immediate pause.
+  autoPauseOfflineGraceSec: process.env.AUTO_PAUSE_OFFLINE_GRACE_SEC === '0'
+    ? 0
+    : Math.max(1, parseInt(process.env.AUTO_PAUSE_OFFLINE_GRACE_SEC || '90', 10) || 90),
 };

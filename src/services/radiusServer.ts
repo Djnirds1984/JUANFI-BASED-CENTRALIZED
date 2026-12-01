@@ -2,6 +2,7 @@ import dgram from 'dgram';
 import crypto from 'crypto';
 import { getDb } from '../database';
 import { config } from '../config';
+import { recordVoucherUse } from './voucherUsage';
 
 const RADIUS_CODES = {
   ACCESS_REQUEST: 1,
@@ -541,6 +542,8 @@ function authenticateUser(routerId: number, username: string, callingMac?: strin
 
       if (voucher?.id) {
         db.prepare('UPDATE vouchers SET is_used = 1, used_at = datetime(\'now\') WHERE id = ?').run(voucher.id);
+        // Calling-Station-Id is the phone: keep it, or a used code is only a code.
+        recordVoucherUse(db, voucher.id, callingMac);
       }
 
       // Expired: force a short Session-Timeout so the device connects briefly
@@ -622,6 +625,8 @@ function authenticateUser(routerId: number, username: string, callingMac?: strin
       }
 
       db.prepare('UPDATE vouchers SET is_used = 1, used_at = datetime(\'now\') WHERE id = ?').run(voucher.id);
+      // The Access-Request names the device: record it while it is in hand.
+      recordVoucherUse(db, voucher.id, callingMac);
 
       console.log(`[RADIUS-auth] ACCEPT: username=${username}, voucher duration=${voucher?.duration_minutes}min`);
       return { accept: true, replyAttributes: profileAttrs, profileId };

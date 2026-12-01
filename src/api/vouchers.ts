@@ -6,6 +6,7 @@ import { authMiddleware } from '../middleware/auth';
 import {
   creditMacAccount, bindMacToken, secondsToUptimeLimit, propagateTimeToRouter,
 } from '../services/timeCredit';
+import { attachVoucherUsedBy, recordVoucherUse } from '../services/voucherUsage';
 
 const router = Router();
 
@@ -150,6 +151,9 @@ router.post('/redeem', async (req: Request, res: Response) => {
         e.status = 409;
         throw e;
       }
+      // The portal knows the phone: this is the one redemption path that can
+      // record the MAC itself, so the shop can find the customer afterwards.
+      recordVoucherUse(db, voucher.id, macNoColon);
       return creditMacAccount(db, routerId, macNoColon, minutes, authMode);
     })();
 
@@ -300,6 +304,10 @@ router.get('/router/:routerId', async (req: Request, res: Response) => {
         v.radius_profile_name = v.radius_profile_id ? (profileMap[v.radius_profile_id] || null) : null;
       }
     }
+
+    // Each used row carries who burned it: the MAC stamped at redemption, or the
+    // device the mirror still knows under that login.
+    attachVoucherUsedBy(db, vouchers as any[]);
 
     res.json({ vouchers, total, routerUsers });
   } catch (error) {

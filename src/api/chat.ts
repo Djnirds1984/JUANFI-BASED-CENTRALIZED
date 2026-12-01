@@ -3,6 +3,9 @@ import fs from 'fs';
 import path from 'path';
 import { getDb } from '../database';
 import { authMiddleware } from '../middleware/auth';
+import { vendoCandidates, vendoForClient } from '../services/vendoRoster';
+import type { ClientVendo } from '../services/vendoRoster';
+import type { VendoCandidate } from '../services/vendoAutoSelect';
 
 const router = Router();
 
@@ -21,6 +24,62 @@ function normalizeIdentity(macRaw: unknown, ipRaw: unknown): string {
 function parseRouterId(value: unknown): number {
   const n = parseInt(String(value ?? ''), 10);
   return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+const IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+/** The lease the portal reported, when it looks like one. */
+function cleanClientIp(raw: unknown): string {
+  const ip = String(raw || '').trim();
+  return IPV4.test(ip) ? ip : '';
+}
+
+/**
+ * Remember the lease the portal reported for this browser.
+ *
+ * A chat is keyed by MAC, and a MAC says nothing about where in the shop the
+ * customer is standing - sub-vendos are separate VLAN/DHCP networks, and a
+ * complaint is only actionable when the admin can name the network (and the
+ * machine on it). The portal already sends its own lease with every poll,
+ * message and read, so the thread keeps the latest one.
+ */
+function rememberClientIp(thread: any, raw: unknown): void {
+  const ip = cleanClientIp(raw);
+  if (!thread || !ip || String(thread.client_ip || '') === ip) return;
+  const db = getDb();
+  db.prepare("UPDATE chat_threads SET client_ip = ?, client_ip_at = datetime('now') WHERE id = ?")
+    .run(ip, thread.id);
+  thread.client_ip = ip;
+}
+
+/**
+ * Best lease known for a thread: what the portal reported, then the identity
+ * itself for IP-keyed threads, then the router's own device mirror (which
+ * keeps the last address even after the phone is gone).
+ */
+function clientIpOf(thread: any): string {
+  const stored = cleanClientIp(thread?.client_ip);
+  if (stored) return stored;
+
+  const mac = String(thread?.mac || '').trim();
+  if (mac.indexOf('ip:') === 0) return cleanClientIp(mac.slice(3));
+  if (!mac) return '';
+
+  const row = getDb().prepare(
+    `SELECT ip_address FROM active_devices
+     WHERE router_id = ? AND mac_address = ? AND ip_address <> ''
+     ORDER BY last_seen DESC LIMIT 1`
+  ).get(parseRouterId(thread.router_id), mac) as any;
+  return cleanClientIp(row && row.ip_address);
+}
+
+/** Where this customer sits: their lease and the sub-vendo serving it. */
+function networkFor(
+  thread: any,
+  candidates?: VendoCandidate[],
+): { clientIp: string; vendo: ClientVendo | null } {
+  const clientIp = clientIpOf(thread);
+  return { clientIp, vendo: vendoForClient(clientIp, parseRouterId(thread?.router_id), candidates) };
 }
 
 function ensureThread(mac: string, routerId: number) {
@@ -120,6 +179,7 @@ router.get('/thread', (req: Request, res: Response) => {
       res.json({ thread: null, messages: [], unread: 0 });
       return;
     }
+    rememberClientIp(thread, req.query.ip);
     const after = parseInt(String(req.query.after || '0'), 10) || 0;
     const messages = db
       .prepare(
@@ -159,6 +219,7 @@ router.post('/messages', (req: Request, res: Response) => {
     }
 
     const thread = ensureThread(mac, parseRouterId(req.body?.routerId));
+    rememberClientIp(thread, req.body?.ip);
     const message = insertMessage(thread, 'user', body, '');
     res.json({ message });
   } catch (error: any) {
@@ -193,6 +254,7 @@ router.post(
       }
 
       const thread = ensureThread(mac, parseRouterId(req.query.routerId));
+      rememberClientIp(thread, req.query.ip);
       const message = insertMessage(thread, 'user', '', imagePath);
       res.json({ message });
     } catch (error: any) {
@@ -211,9 +273,10 @@ router.post('/read', (req: Request, res: Response) => {
     }
     const db = getDb();
     const thread = db
-      .prepare('SELECT id FROM chat_threads WHERE mac = ? AND router_id = ?')
+      .prepare('SELECT * FROM chat_threads WHERE mac = ? AND router_id = ?')
       .get(mac, parseRouterId(req.body?.routerId)) as any;
     if (thread) {
+      rememberClientIp(thread, req.body?.ip);
       db.prepare("UPDATE chat_messages SET read_by_user = 1 WHERE thread_id = ? AND sender = 'admin'").run(thread.id);
     }
     res.json({ ok: true });
@@ -232,15 +295,24 @@ router.get('/threads', (_req: Request, res: Response) => {
     const db = getDb();
     const threads = db
       .prepare(
-        `SELECT t.id, t.mac, t.router_id, t.last_message_at, t.last_preview, t.unread_admin, t.created_at,
+        `SELECT t.id, t.mac, t.router_id, t.client_ip, t.client_ip_at,
+                t.last_message_at, t.last_preview, t.unread_admin, t.created_at,
                 r.name AS router_name
          FROM chat_threads t
          LEFT JOIN routers r ON r.id = t.router_id
          ORDER BY COALESCE(t.last_message_at, t.created_at) DESC
          LIMIT 200`,
       )
-      .all();
-    res.json(threads);
+      .all() as any[];
+    // Resolve the roster once, then place every thread on its network so the
+    // inbox can answer "which sub-vendo is this customer standing at?".
+    const candidates = vendoCandidates();
+    res.json(threads.map((thread) => {
+      const network = networkFor(thread, candidates);
+      // client_ip is the lease to show: the stored one when the portal reported
+      // it, otherwise the mirror/IP-keyed fallback the resolver found.
+      return { ...thread, client_ip: network.clientIp, vendo: network.vendo };
+    }));
   } catch (error: any) {
     console.error('Chat threads error:', error);
     res.status(500).json({ error: error.message });

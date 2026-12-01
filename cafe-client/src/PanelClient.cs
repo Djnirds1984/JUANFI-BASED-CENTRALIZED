@@ -154,6 +154,71 @@ namespace JuanFiCafe
             return Send("POST", Config.PanelApi("/agent/relock"), "{}", token);
         }
 
+        /// One pulse (or a batch of them) for the panel to turn into minutes. The
+        /// seq makes a retry harmless: the panel ignores anything it has counted.
+        public static Reply Coin(string token, long seq, int count, string at)
+        {
+            string json = "{\"seq\":" + seq.ToString(CultureInfo.InvariantCulture) +
+                          ",\"count\":" + count.ToString(CultureInfo.InvariantCulture) +
+                          ",\"at\":" + MiniJson.Quote(at) + "}";
+            return Send("POST", Config.PanelApi("/agent/coin"), json, token);
+        }
+
+        /// What the newest build is. A plain GET so a PC that has not been added to
+        /// the shop yet can still update itself.
+        public static Reply Manifest(string baseUrl)
+        {
+            if (string.IsNullOrEmpty(baseUrl)) return new Reply();
+            return Send("GET", baseUrl.TrimEnd('/') + "/api/cafe/agent/manifest", null, null);
+        }
+
+        /// Raw bytes, not JSON: an exe is not a document. Used only by the updater,
+        /// which verifies the size and sha256 itself.
+        public static bool Download(string url, string target, out string error)
+        {
+            error = "";
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = 30000;
+                req.ReadWriteTimeout = 60000;
+                req.UserAgent = "AirCoinsCafeClient/" + Config.Version;
+                using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
+                {
+                    if ((int)res.StatusCode < 200 || (int)res.StatusCode >= 300)
+                    {
+                        error = "the panel answered " + ((int)res.StatusCode).ToString(CultureInfo.InvariantCulture);
+                        return false;
+                    }
+                    using (Stream input = res.GetResponseStream())
+                    using (FileStream output = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        byte[] buffer = new byte[81920];
+                        while (true)
+                        {
+                            int read;
+                            try { read = input.Read(buffer, 0, buffer.Length); }
+                            catch (Exception err) { error = err.Message; return false; }
+                            if (read <= 0) break;
+                            output.Write(buffer, 0, read);
+                        }
+                    }
+                }
+                return true;
+            }
+            catch (WebException wex)
+            {
+                error = wex.Message;
+                return false;
+            }
+            catch (Exception err)
+            {
+                error = err.Message;
+                return false;
+            }
+        }
+
         // ------------------------------------------------------- discovery
 
         /// Shout on the LAN for a panel that will answer, so an install does not

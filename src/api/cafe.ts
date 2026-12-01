@@ -1,11 +1,11 @@
 import { Router, Request, Response } from 'express';
-import fs from 'fs';
-import path from 'path';
 import { getDb } from '../database';
 import { authMiddleware } from '../middleware/auth';
+import { AGENT_EXE, AGENT_SETUP, readRelease } from '../services/agentRelease';
 import { agentPanelUrl, agentVersion } from '../services/cafeDiscovery';
 import {
   CafeError,
+  addCafeCoins,
   addCafeMachine,
   agentHeartbeat,
   agentRelock,
@@ -187,37 +187,86 @@ router.get('/discover', (_req: Request, res: Response) => {
  * per machine later - so a technician can pull it straight onto a USB stick from
  * the desktop being set up.
  */
-/** Where the built agent can be found: a compiled dist/ tree and a ts-node checkout. */
-function agentBinary(): string {
-  const candidates = [
-    path.join(__dirname, '..', 'cafe-client', 'dist', 'JuanFiCafe.exe'),
-    path.join(__dirname, '..', '..', 'cafe-client', 'dist', 'JuanFiCafe.exe'),
-    path.join(process.cwd(), 'cafe-client', 'dist', 'JuanFiCafe.exe'),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return '';
-}
 
-router.get('/agent/download', (_req: Request, res: Response) => {
-  const file = agentBinary();
-  if (!file) {
+/**
+ * What the newest build is and where to get it. Deliberately unauthenticated and
+ * tied to no machine: an agent that has not been added to the shop yet - or one
+ * whose token the panel forgot - must still be able to update itself.
+ */
+router.get('/agent/manifest', (_req: Request, res: Response) => {
+  const release = readRelease();
+  if (!release) {
     res.status(404).json({ error: 'The agent has not been built on this panel. Run cafe-client\\build.ps1.' });
     return;
   }
-  res.download(file, 'JuanFiCafe.exe');
+  res.json({
+    product: release.product,
+    version: release.version,
+    size: release.size,
+    sha256: release.sha256,
+    builtAt: release.builtAt,
+    notes: '',
+    // Relative on purpose: an agent that found the panel on the LAN must download
+    // from the address it found, not from a domain it may not be able to reach.
+    url: '/api/cafe/agent/download',
+    installer: release.installer ? '/api/cafe/agent/installer' : '',
+  });
+});
+
+router.get('/agent/download', (_req: Request, res: Response) => {
+  const release = readRelease();
+  if (!release || !release.file) {
+    res.status(404).json({ error: 'The agent has not been built on this panel. Run cafe-client\\build.ps1.' });
+    return;
+  }
+  res.setHeader('Content-Length', String(release.size));
+  res.setHeader('x-Agent-Version', release.version);
+  res.setHeader('x-Agent-Sha256', release.sha256);
+  res.download(release.file, AGENT_EXE);
+});
+
+/** The setup exe, which carries the agent inside it. */
+router.get('/agent/installer', (_req: Request, res: Response) => {
+  const release = readRelease();
+  if (!release || !release.installer) {
+    res.status(404).json({ error: 'The setup exe has not been built on this panel. Run cafe-client\\build.ps1.' });
+    return;
+  }
+  res.setHeader('x-Agent-Version', release.version);
+  res.setHeader('x-Agent-Sha256', release.sha256);
+  res.download(release.installer, AGENT_SETUP);
+});
+
+/**
+ * A coin acceptor dropped pulses into a desktop's agent. Counted against the
+ * machine's own token, exactly like its heartbeat, and answered with the new
+ * deadline so the agent can lift the lock without waiting for the next tick.
+ */
+router.post('/agent/coin', (req: Request, res: Response) => {
+  const token = agentToken(req);
+  if (!token) {
+    res.status(400).json({ error: 'X-Cafe-Token is required' });
+    return;
+  }
+  try {
+    const ack = addCafeCoins(token, { seq: req.body?.seq, count: req.body?.count, at: req.body?.at });
+    res.json(ack);
+  } catch (error) {
+    fail(res, error);
+  }
 });
 
 /** What to write into config.ini, with this panel's own address already filled in. */
 router.get('/setup', (_req: Request, res: Response) => {
   const url = agentPanelUrl();
+  const release = readRelease();
   res.json({
     panelUrl: url,
-    version: agentVersion(),
-    configIni: `[agent]\nServer=${url}\n`,
+    version: release ? release.version : agentVersion(),
+    installerUrl: release && release.installer ? `${url}/api/cafe/agent/installer` : '',
+    configIni: `[agent]\nMode=server\nServer=${url}\n`,
     // A one-liner a technician can paste into PowerShell on the desktop.
-    installLine: `powershell -Command "Invoke-WebRequest ${url}/api/cafe/agent/download -OutFile $env:TEMP\\JuanFiCafe.exe"`,
+    installLine: `powershell -Command "Invoke-WebRequest ${url}/api/cafe/agent/download -OutFile $env:TEMP\\${AGENT_EXE}"`,
   });
 });
 

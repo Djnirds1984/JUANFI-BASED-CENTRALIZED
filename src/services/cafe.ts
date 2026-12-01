@@ -29,6 +29,10 @@ export interface CafeSettings {
   default_minutes: number;
   admin_password_hash: string;
   pause_on_admin: number;
+  /** Peso value of one pulse from an acceptor wired to a desktop. */
+  coin_value: number;
+  /** Minutes bought per peso; 0 means "derive it from rate_list". */
+  coin_minutes: number;
   updated_at: string;
 }
 
@@ -79,6 +83,8 @@ export function getCafeSettings(routerId: number): CafeSettings {
     default_minutes: 60,
     admin_password_hash: '',
     pause_on_admin: 1,
+    coin_value: 1,
+    coin_minutes: 0,
     updated_at: '',
   };
 }
@@ -92,19 +98,39 @@ export function saveCafeSettings(routerId: number, patch: Partial<CafeSettings>)
     rate_list: String(patch.rate_list ?? current.rate_list).slice(0, 2000),
     default_minutes: clampMinutes(patch.default_minutes, current.default_minutes),
     pause_on_admin: patch.pause_on_admin === undefined ? current.pause_on_admin : (Number(patch.pause_on_admin) === 1 ? 1 : 0),
+    coin_value: clampCoinValue(patch.coin_value, current.coin_value),
+    coin_minutes: clampCoinMinutes(patch.coin_minutes, current.coin_minutes),
   };
   db.prepare(
-    `INSERT INTO cafe_settings (router_id, enabled, currency, rate_list, default_minutes, admin_password_hash, pause_on_admin, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    `INSERT INTO cafe_settings (router_id, enabled, currency, rate_list, default_minutes, admin_password_hash, pause_on_admin, coin_value, coin_minutes, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(router_id) DO UPDATE SET
        enabled = excluded.enabled,
        currency = excluded.currency,
        rate_list = excluded.rate_list,
        default_minutes = excluded.default_minutes,
        pause_on_admin = excluded.pause_on_admin,
+       coin_value = excluded.coin_value,
+       coin_minutes = excluded.coin_minutes,
        updated_at = excluded.updated_at`
-  ).run(routerId, next.enabled, next.currency, next.rate_list, next.default_minutes, current.admin_password_hash, next.pause_on_admin);
+  ).run(routerId, next.enabled, next.currency, next.rate_list, next.default_minutes, current.admin_password_hash, next.pause_on_admin, next.coin_value, next.coin_minutes);
   return getCafeSettings(routerId);
+}
+
+function clampCoinValue(value: any, fallback: number): number {
+  const current = Number.isFinite(Number(fallback)) && Number(fallback) > 0 ? Number(fallback) : 1;
+  if (value === undefined || value === null || value === '') return Math.round(current * 100) / 100;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return Math.round(current * 100) / 100;
+  return Math.round(Math.min(1000, n) * 100) / 100;
+}
+
+function clampCoinMinutes(value: any, fallback: number): number {
+  const current = Number.isFinite(Number(fallback)) ? Math.round(Number(fallback)) : 0;
+  if (value === undefined || value === null || value === '') return Math.max(0, Math.min(1440, current));
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return Math.max(0, Math.min(1440, current));
+  return Math.max(0, Math.min(1440, n));
 }
 
 function clampMinutes(value: any, fallback: number, min = 1): number {
@@ -140,12 +166,12 @@ export async function setAdminPassword(routerId: number, plain: string): Promise
   // A bare two-column insert would leave the schema default of an empty rate list,
   // so setting a password alone would silently delete the shop's price buttons.
   db.prepare(
-    `INSERT INTO cafe_settings (router_id, enabled, currency, rate_list, default_minutes, admin_password_hash, pause_on_admin, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    `INSERT INTO cafe_settings (router_id, enabled, currency, rate_list, default_minutes, admin_password_hash, pause_on_admin, coin_value, coin_minutes, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(router_id) DO UPDATE SET
        admin_password_hash = excluded.admin_password_hash,
        updated_at = excluded.updated_at`
-  ).run(routerId, defaults.enabled, defaults.currency, defaults.rate_list, defaults.default_minutes, hash, defaults.pause_on_admin);
+  ).run(routerId, defaults.enabled, defaults.currency, defaults.rate_list, defaults.default_minutes, hash, defaults.pause_on_admin, defaults.coin_value, defaults.coin_minutes);
 }
 
 /**
@@ -467,7 +493,7 @@ export function claimAgentMachine(input: { hostname?: string; ip?: string; mac?:
  * the moment the machine learns its boot id, which is how a reboot that was meant
  * to escape the lock instead hands the desktop straight back to the customer.
  */
-export function agentHeartbeat(token: string, input: { bootId?: string; ip?: string; version?: string; hostname?: string }): (MachineState & { machineId: number; paused: boolean }) | null {
+export function agentHeartbeat(token: string, input: { bootId?: string; ip?: string; version?: string; hostname?: string }): (MachineState & { machineId: number; paused: boolean; rateText: string }) | null {
   const db = getDb();
   const machine = db.prepare('SELECT * FROM cafe_machines WHERE token = ?').get(String(token || '')) as any;
   if (!machine) return null;
@@ -505,7 +531,7 @@ export function agentHeartbeat(token: string, input: { bootId?: string; ip?: str
     db.prepare('UPDATE cafe_machines SET running = 0, paused_at = ? WHERE id = ?').run(sqlUtc(new Date(now)), machine.id);
     logSession(machine.router_id, machine.id, 'expired', 0, 0, '', 'agent');
   }
-  return { ...state, machineId: Number(machine.id), paused: !machine.running };
+  return { ...state, machineId: Number(machine.id), paused: !machine.running, rateText: settings.rate_list };
 }
 
 /** The keyboard-side unlock, verified against the panel so no password is stored on a customer PC. */
@@ -522,6 +548,103 @@ export async function agentUnlock(token: string, password: string): Promise<{ ok
   const updated = pauseCafeMachine(machine.router_id, machine.id, 'admin', 'agent', 'unlocked');
   const state = machineState(updated, settings);
   return { ok: true, state: { ...state, machineId: Number(machine.id) } };
+}
+
+/**
+ * Minutes one peso buys at the coin slot. A shop that set coin_minutes has said
+ * so outright; otherwise the first priced entry on the rate list is the base
+ * rate, which is what keeps a coin slot honest - the packages with a discount
+ * stay a counter sale, because a slot can only ever pay the linear rate.
+ */
+export function coinMinutesPerPeso(settings: CafeSettings): number {
+  const fixed = Math.round(Number(settings?.coin_minutes) || 0);
+  if (fixed > 0) return fixed;
+  for (const rate of parseRateList(settings?.rate_list || '')) {
+    if (rate.amount > 0 && rate.minutes > 0) return rate.minutes / rate.amount;
+  }
+  return 5;
+}
+
+export interface CoinAck {
+  ok: boolean;
+  /** True when this sequence was already counted, so nothing moved. */
+  duplicate: boolean;
+  minutes: number;
+  pesos: number;
+  expiresAt: string | null;
+  secondsLeft: number;
+  state: MachineState & { machineId: number; paused: boolean };
+}
+
+/**
+ * A coin acceptor dropped pulses into the agent and the agent is telling the
+ * panel. The money is turned into minutes here, because expires_at is the one
+ * truth about paid time and only the panel writes it.
+ *
+ * Two rules matter more than the arithmetic:
+ *   - A coin during admin mode is banked on the deadline but does not restart
+ *     the clock. Paying must never be a way out of the shop owner's session.
+ *   - A sequence number the panel has already counted is answered, not added
+ *     again, so an agent that retried through an outage is not paid twice.
+ */
+export function addCafeCoins(token: string, input: { seq?: any; count?: any; at?: any }): CoinAck {
+  const db = getDb();
+  const machine = db.prepare('SELECT * FROM cafe_machines WHERE token = ?').get(String(token || '')) as any;
+  if (!machine) throw new CafeError(404, 'Unknown machine token');
+
+  const settings = getCafeSettings(machine.router_id);
+  const now = Date.now();
+  const seq = Math.max(0, Math.round(Number(input?.seq) || 0));
+  const counted = Math.max(0, Number(machine.last_coin_seq) || 0);
+
+  if (seq > 0 && seq <= counted) {
+    const held = machineState(machine, settings, now);
+    return {
+      ok: true,
+      duplicate: true,
+      minutes: 0,
+      pesos: 0,
+      expiresAt: machine.expires_at || null,
+      secondsLeft: held.secondsLeft,
+      state: { ...held, machineId: Number(machine.id), paused: !machine.running },
+    };
+  }
+
+  // One request from a shop's own acceptor is a handful of pulses; a runaway
+  // agent must not be able to buy itself a week of time.
+  const count = Math.min(200, Math.max(1, Math.round(Number(input?.count) || 1)));
+  const pesos = Math.round(count * (Number(settings.coin_value) || 1) * 100) / 100;
+  const minutes = Math.min(24 * 60, Math.max(1, Math.round(pesos * coinMinutesPerPeso(settings))));
+
+  const base = liveDeadline(machine, now);
+  const expiresAt = sqlUtc(new Date(base + minutes * 60000));
+  const nextSeq = seq > 0 ? seq : counted;
+
+  if (machine.mode === 'admin') {
+    // The shop owner has this PC. The deadline still grows (the money was taken),
+    // but running and paused_at stay exactly as they were, so the banked time is
+    // handed back when the owner releases the machine.
+    db.prepare("UPDATE cafe_machines SET expires_at = ?, last_coin_seq = ?, updated_at = datetime('now') WHERE id = ?")
+      .run(expiresAt, nextSeq, machine.id);
+  } else {
+    // A paying coin starts the meter and hands the desktop back on the very next
+    // heartbeat, which is the whole point of putting a slot on a pisonet.
+    db.prepare("UPDATE cafe_machines SET expires_at = ?, running = 1, paused_at = NULL, mode = 'client', last_coin_seq = ?, updated_at = datetime('now') WHERE id = ?")
+      .run(expiresAt, nextSeq, machine.id);
+  }
+  logSession(machine.router_id, machine.id, 'coin', minutes, pesos, `coin slot x${count}${seq > 0 ? ` seq ${seq}` : ''}`, 'coin slot');
+
+  const fresh = db.prepare('SELECT * FROM cafe_machines WHERE id = ?').get(machine.id) as any;
+  const state = machineState(fresh, settings, Date.now());
+  return {
+    ok: true,
+    duplicate: false,
+    minutes,
+    pesos,
+    expiresAt,
+    secondsLeft: state.secondsLeft,
+    state: { ...state, machineId: Number(fresh.id), paused: !fresh.running },
+  };
 }
 
 /** "Lock now" from the agent's own settings window, so a technician can hand a

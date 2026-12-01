@@ -5,6 +5,7 @@ import { getDb } from '../database';
 import { mikroTikService } from '../services/mikrotik';
 import { authMiddleware } from '../middleware/auth';
 import { SHOP_SQL_SHIFT } from '../services/shopTime';
+import { vendoPulse } from '../services/vendoPulse';
 
 const router = Router();
 
@@ -257,6 +258,9 @@ router.get('/summary', async (req: Request, res: Response) => {
       connectedRouters: summary.filter((s) => s.connected).length,
       routers: summary,
       stats: buildOverviewStats(db),
+      // The coin machines live on the same dashboard, so their tally rides in
+      // the same reply - one call per overview tick instead of a second one.
+      vendos: await vendoPulse(),
     });
   } catch (error) {
     console.error('Get summary error:', error);

@@ -15,8 +15,14 @@ namespace JuanFiCafe
 {
     public class Config
     {
-        public const string AppName = "JuanFiCafe";
-        public const string Version = "1.0.0";
+        public const string AppName = "AirCoinsCafeClient";
+        // The name the 1.0 agent installed itself under. A shop upgrading in place
+        // keeps its seat (and its token) because both names are read and only the
+        // old one is ever removed.
+        public const string LegacyAppName = "JuanFiCafe";
+        public const string ProductName = "AirCoins Cafe Client";
+        public const string ExecutableName = "Aircoins_cafeclient.exe";
+        public const string Version = "1.1.1";
 
         static string dir;
         static string file;
@@ -48,6 +54,10 @@ namespace JuanFiCafe
 
         static readonly string[] Defaults = new string[]
         {
+            // Empty Mode means "decide from the Server line": a machine that was
+            // pointed at a panel stays a panel machine across the upgrade, and a
+            // fresh install with no address starts as a standalone pisonet box.
+            "Mode=",
             // Empty Server means "go find the panel on the LAN" first.
             "Server=",
             "Token=",
@@ -56,6 +66,38 @@ namespace JuanFiCafe
             "AutoStart=1",
             "Guard=1",
             "AdminIdle=0",
+
+            // Admin access
+            "AdminHotkey=Ctrl+Alt+F12",
+            "AdminHash=",
+
+            // The blocker
+            "Wallpaper=",
+            "InsertMessage=INSERT COIN",
+            "ShopName=",
+
+            // The little strip that stays on screen while time runs
+            "TimerSide=right",
+            "TimerTop=45",
+
+            // Same Label#minutes#amount shape the panel's rate list uses.
+            "Rates=15 Minutes#15#10|30 Minutes#30#15|1 Hour#60#20|2 Hours#120#35",
+
+            // Coin acceptor
+            "CoinPort=",
+            "CoinBaud=9600",
+            "CoinValue=1",
+            "CoinPulse=any",
+            "CoinDebounceMs=80",
+
+            "AutoUpdate=0",
+
+            // The standalone meter. EndsAt/PausedAt are UTC instants so a reboot
+            // cannot stretch a session; Pesos and Granted are the coin ledger.
+            "EndsAt=",
+            "PausedAt=",
+            "LocalPesos=0",
+            "LocalGranted=0",
         };
 
         public static void Load()
@@ -74,6 +116,16 @@ namespace JuanFiCafe
             if (!File.Exists(FilePath) && File.Exists(seed))
             {
                 try { File.Copy(seed, FilePath, true); } catch { }
+            }
+
+            // An in-place upgrade from the 1.0 agent: carry the old ProgramData file
+            // over so the machine keeps its token and nothing has to be re-added.
+            if (!File.Exists(FilePath))
+            {
+                string legacy = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    LegacyAppName, "config.ini");
+                try { if (File.Exists(legacy)) File.Copy(legacy, FilePath, true); } catch { }
             }
 
             if (File.Exists(FilePath))
@@ -159,6 +211,86 @@ namespace JuanFiCafe
             set { Set("Token", value); }
         }
 
+        /// Point every read and write somewhere else for one run. Only the selftest
+        /// uses this, so it can prove a save/reload round-trip without touching the
+        /// shop's real config.ini.
+        public static void OverrideDir(string folder)
+        {
+            dir = folder;
+            file = Path.Combine(folder, "config.ini");
+            try { Directory.CreateDirectory(folder); } catch { }
+        }
+
+        // -------------------------------------------------------------- modes
+
+        /// "server" means the panel owns the clock, "standalone" means this PC is the
+        /// whole system. An unset Mode is decided from the Server line so an upgrade
+        /// keeps behaving like the machine it is replacing.
+        public static string Mode
+        {
+            get
+            {
+                string mode = Get("Mode", "").Trim().ToLowerInvariant();
+                if (mode == "server" || mode == "standalone") return mode;
+                return ServerUrl.Length > 0 || Token.Length > 0 ? "server" : "standalone";
+            }
+        }
+
+        public static bool ServerMode
+        {
+            get { return Mode == "server"; }
+        }
+
+        // ------------------------------------------------------------ display
+
+        public static string WallpaperPath
+        {
+            get
+            {
+                string chosen = Get("Wallpaper", "").Trim();
+                if (chosen.Length > 0) return chosen;
+                return Path.Combine(Dir, "wallpaper.jpg");
+            }
+        }
+
+        public static string ShopName
+        {
+            get
+            {
+                string name = Get("ShopName", "").Trim();
+                return name.Length > 0 ? name : ProductName;
+            }
+        }
+
+        // -------------------------------------------------------------- coins
+
+        /// Peso value of one acceptor pulse.
+        public static double CoinValue
+        {
+            get
+            {
+                double value;
+                if (!double.TryParse(Get("CoinValue", "1"), NumberStyles.Float, CultureInfo.InvariantCulture, out value)) return 1;
+                return value <= 0 ? 1 : value;
+            }
+        }
+
+        /// -1 means "any byte is a coin"; otherwise the byte the acceptor sends.
+        public static int CoinPulseByte
+        {
+            get
+            {
+                string raw = Get("CoinPulse", "any").Trim();
+                if (raw.Length == 0) return -1;
+                if (raw.Equals("any", StringComparison.OrdinalIgnoreCase)) return -1;
+                if (raw == "\\r" || raw.Equals("CR", StringComparison.OrdinalIgnoreCase)) return 13;
+                if (raw == "\\n" || raw.Equals("LF", StringComparison.OrdinalIgnoreCase)) return 10;
+                int value;
+                return int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out value) && value >= 0 && value <= 255
+                    ? value : -1;
+            }
+        }
+
         // ------------------------------------------------------- autostart
 
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -178,8 +310,11 @@ namespace JuanFiCafe
                     using (RegistryKey key = baseKey.OpenSubKey(RunKey))
                     {
                         if (key == null) continue;
-                        object found = key.GetValue(AppName);
-                        if (found != null) return Convert.ToString(found);
+                        foreach (string name in new string[] { AppName, LegacyAppName })
+                        {
+                            object found = key.GetValue(name);
+                            if (found != null) return Convert.ToString(found);
+                        }
                     }
                 }
                 catch { }
@@ -222,9 +357,14 @@ namespace JuanFiCafe
                     using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default))
                     using (RegistryKey key = baseKey.OpenSubKey(RunKey, true))
                     {
-                        if (key != null && key.GetValue(AppName) != null)
+                        if (key == null) continue;
+                        // The legacy name goes too: leaving it behind would start the
+                        // old agent next to the new one and both would fight over the
+                        // lock screen.
+                        foreach (string name in new string[] { AppName, LegacyAppName })
                         {
-                            key.DeleteValue(AppName, false);
+                            if (key.GetValue(name) == null) continue;
+                            key.DeleteValue(name, false);
                             ok = true;
                         }
                     }

@@ -110,3 +110,110 @@ test('two slots sharing one flat LAN lock neither of them', () => {
   const declared = flat.map((vendo) => ({ ...vendo, subnets: ['10.0.0.0/24'] }));
   assert.equal(namesNetwork(autoSelectVendo('10.0.0.77', 1, declared)), false);
 });
+
+// ------------------------------------------------------------- the roster
+// vendoRoster reads the board registry and the hotspot's config.js, so both are
+// stubbed here: what is under test is which entries survive into the portal list.
+const rosterSource = ts.transpileModule(
+  fs.readFileSync(path.join(root, 'src/services/vendoRoster.ts'), 'utf8'),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+
+const board = { devices: [], config: '' };
+const roster = vm.runInNewContext(
+  `(function (exports, require) { ${rosterSource}\n return exports; })({}, __require)`,
+  {
+    // hotspotConfigPath() joins __dirname; the vm has none of its own.
+    __dirname: root,
+    __require: (name) => {
+      if (name === './deviceRegistry') {
+        return { loadDevices: () => board.devices, firmwareTypeOf: (d) => d.firmwareType || 'aircoins' };
+      }
+      if (name === './vendoAutoSelect') return { ipInSubnet, vendoServesClient };
+      if (name === 'fs') return { readFileSync: () => board.config, default: { readFileSync: () => board.config } };
+      if (name === 'path') return { join: () => 'config.js', default: { join: () => 'config.js' } };
+      throw new Error('unexpected require: ' + name);
+    },
+  },
+);
+
+test('a legacy address on a network a registered box claims is dropped', () => {
+  // The shop that reported this: the board moved from the DHCP lease 10.0.200.239
+  // to 10.0.200.208, the hotspot config was never edited, and the two entries
+  // claiming one /24 left the portal on the dead one - "this sub-vendo is offline"
+  // while the box in front of the customer was reporting every few seconds.
+  const melanie = { id: 5, name: 'QRtek_Melanie', ip: '10.0.200.208', routerId: 1, firmwareType: 'aircoins' };
+  board.devices = [melanie];
+  board.config = 'var multiVendoAddresses = ['
+    + '{ vendoName: "VENDO2001", vendoIp: "10.0.200.239", chargingEnable: false, eloadEnable: false },'
+    + '{ vendoName: "Annex", vendoIp: "10.0.77.5", chargingEnable: false, eloadEnable: false }'
+    + '];';
+
+  // Array.from, not .map: the array comes from another realm and deepStrictEqual
+  // compares prototypes.
+  assert.deepEqual(Array.from(roster.vendoCandidates(), (vendo) => vendo.value), ['aircoins:5', '10.0.77.5'],
+    'the stale alias goes, a legacy box on another network stays');
+
+  // With the tie gone the phone's own lease names the box it is standing at.
+  const choice = autoSelectVendo('10.0.200.50', 1, roster.vendoCandidates());
+  assert.equal(choice && choice.value, 'aircoins:5');
+  assert.equal(namesNetwork(choice), true);
+
+  assert.equal(roster.registryClaims([melanie], '10.0.200.239'), true, 'the whole /24 is claimed');
+  assert.equal(roster.registryClaims([melanie], '10.0.201.239'), false, 'a neighbouring /24 is not');
+  assert.equal(
+    roster.registryClaims([{ ip: '10.0.99.5', hotspotSubnets: ['10.0.30.0/24'] }], '10.0.30.7'),
+    true,
+    'a declared subnet is honoured',
+  );
+});
+
+// ------------------------------------------------------- the view of the shop
+//
+// A dropdown could only ever show one machine's takings, so every other box went
+// unmonitored while it did. The page is cards now, and each card has to carry the
+// two numbers that matter at a glance: today's sales and who is online right now.
+
+test('every vendo gets a card with its own takings, not a shared dropdown', () => {
+  const page = fs.readFileSync(path.join(root, 'public/js/app.js'), 'utf8');
+  const client = fs.readFileSync(path.join(root, 'public/js/api.js'), 'utf8');
+  const api = fs.readFileSync(path.join(root, 'src/api/nodemcu.ts'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'public/css/style.css'), 'utf8');
+
+  // The selector is gone: nothing may scroll one machine into view any more.
+  assert.ok(!page.includes('aircoins-device-select'), 'the device dropdown is gone');
+
+  // One card per machine, opened by name, with the settings screen unchanged
+  // behind it.
+  assert.ok(page.includes("class=\"aircoins-cards\""), 'the cards are a grid');
+  assert.match(page, /class="aircoins-card-name" onclick="App\.openAirCoinsDevice\(\$\{d\.id\}\)"/);
+  assert.ok(page.includes('App.closeAirCoinsDevice()'), 'a card has a way back to the others');
+
+  // The landing info the shop asked for: sales today and live customers.
+  assert.ok(page.includes("this.renderAirCoinsStat('Sales today'"));
+  assert.ok(page.includes("this.renderAirCoinsStat('Online now'"));
+  assert.ok(page.includes('live.coinsToday') && page.includes('live.customersLive'));
+
+  // The whole shop's tally, drawn inside the grid so the same 5-second swap
+  // that refreshes the cards refreshes it too. It counts the cards on screen,
+  // so a search narrows both the grid and the numbers under it.
+  assert.match(page, /\$\{onlineCount\} online/);
+  assert.match(page, /shown\.length - onlineCount\} offline/);
+  assert.ok(css.includes('.aircoins-counts'), 'the tally spans the grid');
+
+  // The numbers move on their own, or the cards would be stale the moment the
+  // page finished painting.
+  assert.ok(page.includes('startAirCoinsCardsPoller()'));
+  // Those pollers only run while the sub-tab reads "config", and on this side
+  // there is no tab switch to put it back - so arriving from the JuanFi devices
+  // tab must not leave it reading "devices".
+  assert.match(page, /this\._subvendoType === 'aircoins'\) \{\s*this\._subvendoTab = 'config';/);
+
+  // The cards cost one call, and the route behind it has to exist: asking
+  // /devices/:id/aircoins once per card would be one query per machine on a
+  // page a shop leaves open all day.
+  assert.match(client, /async nodemcuAirCoinsOverview\(\)[\s\S]{0,120}\/nodemcu\/aircoins\/overview/);
+  assert.match(api, /router\.get\('\/aircoins\/overview'/);
+  assert.match(api, /summary: vendoLiveSummary\(device\.id\)/);
+  assert.ok(api.includes("firmwareTypeOf(device) === 'aircoins'"), 'only coin machines get a card');
+});

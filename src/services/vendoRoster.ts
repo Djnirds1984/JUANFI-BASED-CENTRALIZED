@@ -1,8 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import { loadDevices, firmwareTypeOf } from './deviceRegistry';
-import { vendoServesClient } from './vendoAutoSelect';
-import type { VendoCandidate } from './vendoAutoSelect';
+import { autoSelectVendo, ipInSubnet, vendoServesClient } from './vendoAutoSelect';
+import type { AutoVendoReason, VendoCandidate } from './vendoAutoSelect';
 import type { NodeMcuDevice } from './nodemcu';
 
 /*
@@ -52,6 +52,25 @@ export function hotspotConfigPath(): string {
 }
 
 /**
+ * Does a registered board already claim `address`?
+ *
+ * A device's own address counts as its whole /24 (the wiring default); declared
+ * hotspot subnets are honoured with whatever mask they were given.
+ */
+export function registryClaims(
+  devices: Array<{ ip?: string; hotspotSubnets?: string[] }>,
+  address: string,
+): boolean {
+  const target = String(address || '').trim();
+  if (!target) return false;
+  return (devices || []).some((device) => {
+    const declared = Array.isArray(device.hotspotSubnets) ? device.hotspotSubnets : [];
+    if (declared.some((subnet) => ipInSubnet(target, String(subnet || '')))) return true;
+    return ipInSubnet(target, String(device.ip || ''));
+  });
+}
+
+/**
  * Every machine a portal could offer, in the shape its picker uses: the
  * AirCoins ones from the registry, then the JuanFi ones from the hotspot's own
  * config.js. An address registered as AirCoins is skipped - the registry is
@@ -85,7 +104,15 @@ export function vendoCandidates(): VendoCandidate[] {
   return [
     ...airCoins,
     ...legacy
-      .filter((vendo) => !ours.has(String(vendo.vendoIp || '').trim()))
+      // A legacy line is only an address: no MAC, no id, no heartbeat. When a
+      // registered board already claims that network it is the same machine under
+      // an old lease, and keeping both makes two candidates claim one /24 - the
+      // tie autoSelectVendo refuses to break, which drops the portal back onto an
+      // arbitrary entry and tells the customer the sub-vendo is offline.
+      .filter((vendo) => {
+        const address = String(vendo.vendoIp || '').trim();
+        return !ours.has(address) && !registryClaims(devices, address);
+      })
       .map((vendo) => ({
         value: String(vendo.vendoIp || ''),
         name: vendo.vendoName || vendo.vendoIp,
@@ -111,4 +138,40 @@ export function foreignVendo(source: any, vendo: { id: number; ip: string }): bo
   if (!clientIp) return false;
   const routerId = parseInt(String(source?.routerId || '1'), 10) || 0;
   return !vendoServesClient(clientIp, routerId, vendoCandidates(), `aircoins:${vendo.id}`, vendo.ip);
+}
+
+export type ClientVendo = {
+  /** The portal's own value: `aircoins:<id>` or a legacy address. */
+  value: string;
+  name: string;
+  /** Address the machine is reached on. */
+  ip: string;
+  /** How the match was made - see AutoVendoReason. */
+  reason: AutoVendoReason;
+};
+
+/**
+ * Which machine serves the network this lease sits on.
+ *
+ * Same decision the portal's coin lock makes (autoSelectVendo), so a chat can
+ * never name one machine while the portal refuses coins for another. `reason`
+ * carries the certainty: only 'address'/'subnet' actually place the customer on
+ * a segment, while 'router'/'only' are fallbacks the UI must mark as a guess.
+ */
+export function vendoForClient(
+  clientIp: string,
+  routerId: number,
+  candidates: VendoCandidate[] = vendoCandidates(),
+): ClientVendo | null {
+  const ip = String(clientIp || '').trim();
+  if (!ip) return null;
+  const choice = autoSelectVendo(ip, routerId, candidates);
+  if (!choice) return null;
+  const picked = (candidates || []).find((candidate) => candidate && candidate.value === choice.value);
+  return {
+    value: choice.value,
+    name: choice.name,
+    ip: picked ? String(picked.ip || '') : '',
+    reason: choice.reason,
+  };
 }

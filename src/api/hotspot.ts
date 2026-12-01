@@ -100,7 +100,12 @@ router.post('/router/:routerId', async (req: Request, res: Response) => {
   }
 });
 
-router.put('/router/:routerId/:userId', (req: Request, res: Response) => {
+// Numeric ids on purpose. A generic '/router/:routerId/:userId' declared here
+// also matches every two-segment literal route below it, so PUT
+// /router/1/anti-tethering arrived here with userId = NaN and answered
+// 404 "User not found" before its own handler was ever reached. Both ids are
+// database row ids, so digits are the only thing this route may claim.
+router.put('/router/:routerId(\\d+)/:userId(\\d+)', (req: Request, res: Response) => {
   try {
     const routerId = parseInt(req.params.routerId);
     const userId = parseInt(req.params.userId);

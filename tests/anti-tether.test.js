@@ -108,6 +108,14 @@ test('service, API and panel are wired to the shared contract', () => {
   assert.match(api, /router\.get\('\/router\/:routerId\/anti-tethering'/);
   assert.match(api, /router\.put\('\/router\/:routerId\/anti-tethering'/);
   assert.match(api, /typeof req\.body\?\.enabled !== 'boolean'/);
+  // The generic hotspot-user route is declared above the literal ones, so it has
+  // to be pinned to numeric ids: unpinned it also matches PUT /router/1/anti-
+  // tethering with userId = NaN and the panel answers "User not found" without
+  // ever reaching the handler above.
+  assert.ok(
+    api.includes(String.raw`router.put('/router/:routerId(\\d+)/:userId(\\d+)'`),
+    'the user route must only claim numeric ids, or it swallows the named routes'
+  );
 
   const client = fs.readFileSync(path.join(root, 'public/js/api.js'), 'utf8');
   assert.match(client, /async getAntiTethering\(routerId\)/);

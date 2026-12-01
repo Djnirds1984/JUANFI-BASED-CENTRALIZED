@@ -12,16 +12,24 @@
  */
 import dgram from 'dgram';
 import { config } from '../config';
+import { agentReleaseVersion } from './agentRelease';
 
 export const DISCOVERY_PORT = Math.max(1024, parseInt(process.env.CAFE_DISCOVERY_PORT || '47808', 10) || 47808);
 const MAGIC = 'JUANFI-CAFE-HUNT';
 const ANSWER = 'JUANFI-CAFE-PANEL';
-const AGENT_VERSION = '1.0.0';
+/**
+ * The version reported when the panel has no built agent to read version.txt
+ * from. It stays a literal because the agent's own build asserts that
+ * `Config.Version` equals this string; once a build is on the box, the manifest
+ * version wins, so the reply always names the build actually on offer.
+ */
+const AGENT_VERSION = '1.1.1';
 
 let socket: dgram.Socket | null = null;
 
 export function agentVersion(): string {
-  return AGENT_VERSION;
+  const built = agentReleaseVersion();
+  return built && built !== '0.0.0' ? built : AGENT_VERSION;
 }
 
 /**

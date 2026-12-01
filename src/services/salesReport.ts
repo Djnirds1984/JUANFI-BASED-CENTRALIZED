@@ -5,6 +5,7 @@ import { nodeMcuService, NodeMcuDevice } from './nodemcu';
 import { firmwareTypeOf } from './deviceRegistry';
 import { getSettings, getStatus, statusIsOnline } from './aircoins';
 import { SHOP_SQL_SHIFT, shopToday } from './shopTime';
+import { attachVoucherUsedBy } from './voucherUsage';
 
 // Sales report aggregation across the three revenue sources:
 //  - Sub-vendo / NodeMCU coin sales (device-side lifetime counters)
@@ -218,11 +219,14 @@ export async function buildSalesReport(
   ).get(from, to) as any;
   const vRows = db.prepare(
     `SELECT v.id, v.code, v.username, v.profile, v.price, v.duration_minutes, v.used_at,
-            v.router_id, r.name AS router_name
+            v.used_mac, v.used_hostname, v.router_id, r.name AS router_name
      FROM vouchers v LEFT JOIN routers r ON r.id = v.router_id
      WHERE v.is_used = 1 AND date(v.used_at, '${SHOP_SQL_SHIFT}') BETWEEN ? AND ?
      ORDER BY v.used_at DESC, v.id DESC LIMIT ?`
   ).all(from, to, limit) as any[];
+  // Which phone burned each code - the shop needs this when a customer says the
+  // voucher never worked or the time vanished.
+  attachVoucherUsedBy(db, vRows);
   const vGen = db.prepare(
     `SELECT COUNT(*) AS n, COALESCE(SUM(price), 0) AS amount
      FROM vouchers WHERE date(created_at, '${SHOP_SQL_SHIFT}') BETWEEN ? AND ?`

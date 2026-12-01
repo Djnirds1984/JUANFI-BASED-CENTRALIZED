@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { getDb } from '../database';
 import { mikroTikService } from './mikrotik';
 import { isAutoPauseOfflineEnabled } from './sessionSettings';
+import { config } from '../config';
 
 /**
  * Roaming device sessions.
@@ -15,6 +16,20 @@ import { isAutoPauseOfflineEnabled } from './sessionSettings';
 const TOKEN_BYTES = 24; // 192-bit token -> 48 hex chars
 
 const nowStamp = (): string => new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+/**
+ * When each online session was FIRST seen missing from the router's active
+ * table (session id -> { routerId, at }).
+ *
+ * A single 5s poll without the device is not a disconnect: roaming between
+ * SSIDs, a re-auth and a partially read `/ip/hotspot/active` table all look
+ * exactly the same. Pausing on that first miss froze the balance (disabled
+ * account + RADIUS reject) while the phone was still associated to the SSID,
+ * which customers reported as being "disconnected". `syncSessionsWithDevices`
+ * now leaves the row untouched until the absence has lasted
+ * `config.autoPauseOfflineGraceSec` seconds.
+ */
+const missingSince = new Map<number, { routerId: number; at: number }>();
 
 export function generateSessionToken(): string {
   return crypto.randomBytes(TOKEN_BYTES).toString('hex');
@@ -614,19 +629,47 @@ function autoPauseOfflineSession(db: any, session: any, now: string): boolean {
 }
 
 /**
+ * True when the same account/MAC is still live under ANOTHER router (fresh
+ * heartbeat only, so a dead router's stale `is_online` rows can't block a real
+ * pause forever). Roaming across controllers leaves the OLD router's row
+ * missing indefinitely while the customer is actively online elsewhere.
+ */
+function stillLiveElsewhere(db: any, session: any): boolean {
+  const mac = String(session.mac_address || '');
+  const username = String(session.username || '');
+  if (!mac && !username) return false;
+  const fresh = new Date(Date.now() - Math.max(120, config.autoPauseOfflineGraceSec * 2) * 1000)
+    .toISOString().replace('T', ' ').slice(0, 19);
+  const row = db.prepare(
+    `SELECT 1 AS v FROM device_sessions
+     WHERE router_id <> ? AND is_online = 1 AND last_seen >= ?
+       AND ((? <> '' AND mac_address = ?) OR (? <> '' AND username = ?))
+     LIMIT 1`
+  ).get(session.router_id, fresh, mac, mac, username, username) as any;
+  return !!row;
+}
+
+/**
  * Keep every session in sync with the live MikroTik sessions (runs from the
  * existing 5s background loop). While a device is offline its remaining time
  * freezes (pause semantics), matching the portal's pause/logout flow.
+ *
+ * "Offline" means continuously absent for `config.autoPauseOfflineGraceSec`
+ * seconds, not absent from one snapshot - see `missingSince`.
  */
 export function syncSessionsWithDevices(routerId: number, live: any[]): void {
   const db = getDb();
   const now = nowStamp();
+  const nowMs = Date.now();
+  const graceMs = config.autoPauseOfflineGraceSec * 1000;
 
   const byMac = new Map<string, any>();
   const byUser = new Map<string, any>();
   for (const conn of live || []) {
     const mac = normalizeMac(conn.mac || conn['mac-address']);
-    const user = String(conn.user || '');
+    // Case/whitespace-insensitive: a login that differs only in case must not
+    // read as "missing from the router" (that used to trigger a false pause).
+    const user = String(conn.user || '').trim().toLowerCase();
     if (mac && !byMac.has(mac)) byMac.set(mac, conn);
     if (user && !byUser.has(user)) byUser.set(user, conn);
   }
@@ -641,14 +684,16 @@ export function syncSessionsWithDevices(routerId: number, live: any[]): void {
   const trackedConns = new Set<any>();
 
   for (const session of sessions) {
+    const sessionUser = String(session.username || '').trim().toLowerCase();
     const conn =
       (session.mac_address && byMac.get(session.mac_address)) ||
-      (session.username && byUser.get(session.username)) ||
+      (sessionUser && byUser.get(sessionUser)) ||
       null;
 
     if (conn) trackedConns.add(conn);
 
     if (conn) {
+      missingSince.delete(session.id);
       const left = mikrotikTimeToSeconds(conn['session-time-left']);
       const remaining = left === Infinity ? session.remaining_seconds : Math.max(0, Math.floor(left));
       const status = remaining <= 0 ? 'expired' : 'active';
@@ -658,8 +703,38 @@ export function syncSessionsWithDevices(routerId: number, live: any[]): void {
          WHERE id = ?`
       ).run(remaining, status, now, String(conn.server || ''), session.id);
     } else if (session.is_online === 1) {
-      // Offline with time left: freeze the paid balance (opt-in, RADIUS >
-      // Session Settings) instead of letting the wall clock keep draining.
+      // Absent from THIS snapshot - not necessarily offline. A roam, a re-auth
+      // or a partial active-table read produces the same single miss, so the
+      // row is left untouched until the absence has lasted the grace window.
+      const miss = missingSince.get(session.id);
+      if (!miss) {
+        missingSince.set(session.id, { routerId, at: nowMs });
+        if (graceMs > 0) {
+          console.log(
+            `session ${session.id} (${session.username || session.mac_address}) missing from ` +
+            `router ${routerId}; waiting up to ${config.autoPauseOfflineGraceSec}s for it to reappear`
+          );
+          continue;
+        }
+      } else if (nowMs - miss.at < graceMs) {
+        continue;
+      }
+      missingSince.delete(session.id);
+
+      // Cross-controller roam: the account is online under another router, so
+      // this row is missing only because the device left this one. Freezing it
+      // would cut off a customer who never left the WiFi coverage.
+      if (stillLiveElsewhere(db, session)) {
+        console.log(
+          `auto-pause skipped: ${session.username || session.mac_address} is still online on ` +
+          `another router (session ${session.id})`
+        );
+        continue;
+      }
+
+      // Gone for longer than the grace window: freeze the paid balance
+      // (opt-in, RADIUS > Session Settings) instead of letting the wall clock
+      // keep draining.
       if (session.remaining_seconds > 0) autoPauseOfflineSession(db, session, now);
       const status = session.remaining_seconds <= 0 ? 'expired' : 'paused';
       db.prepare('UPDATE device_sessions SET is_online = 0, status = ?, last_seen = ? WHERE id = ?')
@@ -667,6 +742,13 @@ export function syncSessionsWithDevices(routerId: number, live: any[]): void {
     } else if (session.status === 'active' && session.remaining_seconds <= 0) {
       db.prepare("UPDATE device_sessions SET status = 'expired' WHERE id = ?").run(session.id);
     }
+  }
+
+  // Drop grace timers whose session was deleted/replaced so the map cannot
+  // grow across restarts of the sync loop.
+  const knownSessionIds = new Set(sessions.map((session) => session.id));
+  for (const [sessionId, miss] of missingSince) {
+    if (miss.routerId === routerId && !knownSessionIds.has(sessionId)) missingSince.delete(sessionId);
   }
 
   // Seed a session row for every live connection that has no row yet. This is

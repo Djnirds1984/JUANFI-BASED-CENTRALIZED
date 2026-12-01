@@ -104,8 +104,23 @@ namespace JuanFiCafe
         /// the keys that would step around the lock still get eaten.
         public static bool PasswordMode;
 
-        /// Raised by the hook when Ctrl+Alt+F12 is pressed, on the UI thread.
+        /// Raised by the hook when the admin combination is pressed, on the UI thread.
         public static event Action AdminHotkey;
+
+        /// The combination that opens the admin prompt. Configurable because a shop
+        /// may have a keyboard that has no F12, or a game that eats Ctrl+Alt+F12.
+        public static Hotkey Hotkey
+        {
+            get { return hotkey; }
+        }
+
+        static Hotkey hotkey = Hotkey.Parse("Ctrl+Alt+F12");
+
+        public static void SetHotkey(string text)
+        {
+            hotkey = Hotkey.Parse(text);
+            Log.Write("admin hotkey is " + hotkey.Text);
+        }
 
         public static bool HooksInstalled
         {
@@ -134,37 +149,66 @@ namespace JuanFiCafe
             return (GetAsyncKeyState(vk) & 0x8000) != 0;
         }
 
+        /// Ctrl+Alt+F12 is the factory default and stays compiled in: it is printed
+        /// on the blocker, on the panel page and in the manual, so it has to keep
+        /// working even if the AdminHotkey line has been mistyped.
+        static bool MatchesAdminKey(int vk)
+        {
+            if (vk == VK_F12 && Held(VK_CONTROL) && Held(VK_MENU)) return true;
+
+            Hotkey want = hotkey;
+            if (vk != want.Key) return false;
+            if (Held(VK_CONTROL) != want.Ctrl) return false;
+            if (Held(VK_MENU) != want.Alt) return false;
+            if (Held(VK_SHIFT) != want.Shift) return false;
+            return true;
+        }
+
         static IntPtr OnKeyboard(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0)
             {
-                KBDLLHOOKSTRUCT info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
-                long msg = wParam.ToInt64();
-                bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-
-                // The handover key is read on the way in, never passed on, so the
-                // desktop underneath cannot see it.
-                if (down && info.vkCode == VK_F12 && Held(VK_CONTROL) && Held(VK_MENU))
+                try
                 {
-                    Action handler = AdminHotkey;
-                    if (handler != null) handler();
+                    KBDLLHOOKSTRUCT info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
+                    long msg = wParam.ToInt64();
+                    bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+
+                    // The handover key is read on the way in, never passed on, so the
+                    // desktop underneath cannot see it.
+                    if (down && MatchesAdminKey((int)info.vkCode))
+                    {
+                        Action handler = AdminHotkey;
+                        // This runs inside a user32 callback. Anything thrown here
+                        // has no managed frame to unwind into and takes the whole
+                        // agent - and the lock - with it.
+                        if (handler != null)
+                        {
+                            try { handler(); }
+                            catch (Exception err) { Log.Write("admin hotkey failed: " + err.ToString()); }
+                        }
+                        return (IntPtr)1;
+                    }
+
+                    if (!Swallow) return CallNextHookEx(keyboardHook, nCode, wParam, lParam);
+
+                    if (PasswordMode)
+                    {
+                        // Let the password box be typed into, but keep the escape hatches
+                        // shut: Win, Alt+Tab, Ctrl+Esc, Alt+F4, Ctrl+Alt+Del shortcuts.
+                        if (info.vkCode == VK_LWIN || info.vkCode == VK_RWIN) return (IntPtr)1;
+                        if (info.vkCode == VK_ESCAPE && Held(VK_MENU)) return (IntPtr)1;
+                        if (info.vkCode == VK_ESCAPE && Held(VK_CONTROL)) return (IntPtr)1;
+                        if (info.vkCode == VK_TAB && Held(VK_MENU)) return (IntPtr)1;
+                        if (info.vkCode == VK_F4 && Held(VK_MENU)) return (IntPtr)1;
+                        return CallNextHookEx(keyboardHook, nCode, wParam, lParam);
+                    }
                     return (IntPtr)1;
                 }
-
-                if (!Swallow) return CallNextHookEx(keyboardHook, nCode, wParam, lParam);
-
-                if (PasswordMode)
+                catch (Exception err)
                 {
-                    // Let the password box be typed into, but keep the escape hatches
-                    // shut: Win, Alt+Tab, Ctrl+Esc, Alt+F4, Ctrl+Alt+Del shortcuts.
-                    if (info.vkCode == VK_LWIN || info.vkCode == VK_RWIN) return (IntPtr)1;
-                    if (info.vkCode == VK_ESCAPE && Held(VK_MENU)) return (IntPtr)1;
-                    if (info.vkCode == VK_ESCAPE && Held(VK_CONTROL)) return (IntPtr)1;
-                    if (info.vkCode == VK_TAB && Held(VK_MENU)) return (IntPtr)1;
-                    if (info.vkCode == VK_F4 && Held(VK_MENU)) return (IntPtr)1;
-                    return CallNextHookEx(keyboardHook, nCode, wParam, lParam);
+                    Log.Write("keyboard hook failed: " + err.GetType().Name + ": " + err.Message);
                 }
-                return (IntPtr)1;
             }
             return CallNextHookEx(keyboardHook, nCode, wParam, lParam);
         }
@@ -173,11 +217,18 @@ namespace JuanFiCafe
         {
             if (nCode >= 0 && Swallow && !PasswordMode)
             {
-                long msg = wParam.ToInt64();
-                // Right button, middle button and the wheel go away; a left click can
-                // only ever land on the lock screen, which is fullscreen and topmost.
-                if (msg == 0x0204 || msg == 0x0205 || msg == 0x0207 || msg == 0x0208 ||
-                    msg == 0x020A || msg == 0x020B) return (IntPtr)1;
+                try
+                {
+                    long msg = wParam.ToInt64();
+                    // Right button, middle button and the wheel go away; a left click can
+                    // only ever land on the lock screen, which is fullscreen and topmost.
+                    if (msg == 0x0204 || msg == 0x0205 || msg == 0x0207 || msg == 0x0208 ||
+                        msg == 0x020A || msg == 0x020B) return (IntPtr)1;
+                }
+                catch (Exception err)
+                {
+                    Log.Write("mouse hook failed: " + err.GetType().Name + ": " + err.Message);
+                }
             }
             return CallNextHookEx(mouseHook, nCode, wParam, lParam);
         }

@@ -396,6 +396,12 @@ class ApiClient {
     return this.get('/nodemcu/aircoins/claims');
   }
 
+  // One row per AirCoins vendo with the money and the customers it has right
+  // now, so the card list costs a single call instead of one per machine.
+  async nodemcuAirCoinsOverview() {
+    return this.get('/nodemcu/aircoins/overview');
+  }
+
   async nodemcuApproveAirCoinsClaim(id, data) {
     return this.post(`/nodemcu/aircoins/claims/${id}/approve`, data || {});
   }
@@ -1156,6 +1162,16 @@ class ApiClient {
 
   async getCafeSetup() {
     return this.get('/cafe/setup');
+  }
+
+  // What the panel can hand out right now. Null when nothing was built, so the
+  // page can fall back to "no download" instead of shouting at the operator.
+  async getCafeAgentManifest() {
+    try {
+      return await this.get('/cafe/agent/manifest');
+    } catch (err) {
+      return null;
+    }
   }
 }
 

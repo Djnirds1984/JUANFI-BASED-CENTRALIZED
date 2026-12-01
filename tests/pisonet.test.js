@@ -276,6 +276,81 @@ test('resetting wipes paid time and releasing hands a serviced PC back paused', 
   assert.equal(untouched.mode, 'client');
 });
 
+// ---------------------------------------------------------------- the coin slot
+
+test('a coin buys time from the price list and hands the desktop over', async () => {
+  // The starter list, stated here so this test does not depend on what an earlier
+  // one typed into the settings row.
+  cafe.saveCafeSettings(ROUTER, {
+    rate_list: '15 Minutes#15#10|30 Minutes#30#15|1 Hour#60#20|2 Hours#120#35',
+    coin_value: 1,
+    coin_minutes: 0,
+  });
+  assert.equal(cafe.coinMinutesPerPeso(cafe.getCafeSettings(ROUTER)), 1.5, 'fifteen minutes for ten pesos');
+
+  const machine = await cafe.addCafeMachine(ROUTER, { name: 'PC-COIN', macAddress: 'AA:BB:CC:DD:EE:C1' });
+  const paid = cafe.addCafeCoins(machine.token, { seq: 1, count: 1 });
+  assert.equal(paid.ok, true);
+  assert.equal(paid.duplicate, false);
+  assert.equal(paid.pesos, 1);
+  assert.equal(paid.minutes, 2);
+  assert.ok(paid.secondsLeft > 0 && paid.secondsLeft <= 120, `the meter is running, got ${paid.secondsLeft}`);
+  assert.equal(paid.state.locked, false);
+  assert.equal(paid.state.mode, 'client');
+
+  const row = db.prepare('SELECT * FROM cafe_machines WHERE id = ?').get(machine.id);
+  assert.equal(row.running, 1, 'a coin starts the customer clock');
+  const sale = events(machine.id, 'coin');
+  assert.equal(sale.length, 1);
+  assert.equal(sale[0].amount, 1);
+  assert.equal(sale[0].operator, 'coin slot', 'the ledger knows a coin is not a cashier');
+
+  // The same pulse delivered twice - a retry after a dropped reply - must not buy
+  // the same coin twice.
+  const repeat = cafe.addCafeCoins(machine.token, { seq: 1, count: 1 });
+  assert.equal(repeat.duplicate, true);
+  assert.equal(repeat.minutes, 0);
+  assert.equal(events(machine.id, 'coin').length, 1, 'one pulse, one row');
+
+  // Ten pesos at once is the fifteen-minute line, not ten separate roundings.
+  const roll = cafe.addCafeCoins(machine.token, { seq: 2, count: 10 });
+  assert.equal(roll.pesos, 10);
+  assert.equal(roll.minutes, 15);
+
+  assert.throws(() => cafe.addCafeCoins('not-a-token', { seq: 3 }), (err) => err.status === 404, 'an unknown PC cannot buy time');
+});
+
+test('a coin dropped during an admin session banks time instead of ending it', async () => {
+  const machine = await cafe.addCafeMachine(ROUTER, { name: 'PC-COIN-ADMIN', macAddress: 'AA:BB:CC:DD:EE:C2' });
+  await cafe.startCafeSession(ROUTER, machine.id, 30, 10, 'cashier');
+  cafe.pauseCafeMachine(ROUTER, machine.id, 'admin', 'owner', 'unlocked');
+  const before = cafe.remainingSeconds(db.prepare('SELECT * FROM cafe_machines WHERE id = ?').get(machine.id));
+
+  const paid = cafe.addCafeCoins(machine.token, { seq: 1, count: 5 });
+  assert.equal(paid.minutes, 8, 'five pesos at 1.5 minutes each rounds up to eight');
+  assert.equal(paid.state.mode, 'admin', 'the owner still has the PC');
+  assert.equal(paid.state.locked, false, 'and a coin is not a way out of the lock screen either');
+
+  const row = db.prepare('SELECT * FROM cafe_machines WHERE id = ?').get(machine.id);
+  assert.equal(row.running, 0, 'the meter stays stopped while the owner works');
+  const after = cafe.remainingSeconds(row);
+  assert.ok(Math.abs(after - (before + 8 * 60)) <= 2, `banked ${before}s should grow by eight minutes, got ${after}`);
+  await cafe.releaseCafeMachine(ROUTER, machine.id, 'owner');
+});
+
+test('the coin rate is saved with the rest of the shop settings', () => {
+  const saved = cafe.saveCafeSettings(ROUTER, { coin_value: '5', coin_minutes: '3' });
+  assert.equal(saved.coin_value, 5);
+  assert.equal(saved.coin_minutes, 3);
+  assert.equal(cafe.coinMinutesPerPeso(saved), 3, 'a set rate wins over the price list');
+
+  const wild = cafe.saveCafeSettings(ROUTER, { coin_value: 0, coin_minutes: 99999 });
+  assert.equal(wild.coin_value, 5, 'zero is not a price');
+  assert.equal(wild.coin_minutes, 1440, 'a day per coin is the ceiling');
+
+  cafe.saveCafeSettings(ROUTER, { coin_value: 1, coin_minutes: 0 });
+});
+
 // ------------------------------------------------------------ the admin story
 
 // Captured by the unlock test and reused by the reboot and handback tests, since
@@ -477,7 +552,15 @@ const apiSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'api', 'cafe
 test('the agent exists and is what the panel offers for download', () => {
   assert.ok(agentSources.length >= 6, 'the agent sources are there to build');
   assert.ok(agentAll.includes('build.ps1') || fs.existsSync(path.join(agentDir, 'build.ps1')), 'and a build script that needs no SDK');
-  assert.match(apiSource, /'cafe-client', 'dist', 'JuanFiCafe\.exe'/, 'the download route serves the path build.ps1 writes to');
+  // The route reads the build through agentRelease, so that is where the name and
+  // the folder build.ps1 writes to have to agree.
+  const releaseSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'agentRelease.ts'), 'utf8');
+  assert.ok(releaseSource.includes("'cafe-client', 'dist'"), 'the download route serves the folder build.ps1 writes to');
+  assert.match(releaseSource, /AGENT_EXE = 'Aircoins_cafeclient\.exe'/, 'and the exe name build.ps1 writes');
+  assert.match(releaseSource, /AGENT_SETUP = 'Aircoins_cafeclient-Setup\.exe'/, 'plus the setup a technician runs');
+  const buildScript = fs.readFileSync(path.join(agentDir, 'build.ps1'), 'utf8');
+  assert.ok(buildScript.includes('Aircoins_cafeclient'), 'build.ps1 writes that name');
+  assert.ok(buildScript.includes('Aircoins_cafeclient-Setup'), 'and that setup, with the agent embedded in it');
 });
 
 test('every panel endpoint the agent calls is really mounted', () => {
@@ -522,6 +605,33 @@ test('the agent starts itself on boot so rebooting is not an escape', () => {
   assert.ok(agentAll.includes('Config.GetFlag("AutoStart", true) && !Config.AutostartInstalled()'), 'and re-armed on every startup');
   // The panel notices the restart through boot_id, which is the other half of the deal.
   assert.ok(agentAll.includes('BootId = Guid.NewGuid'), 'a boot id is generated per process');
+});
+
+// ------------------------------------------------- failing windows stay failures
+//
+// The unhandled-exception box WinForms shows by default offers "Quit", and on a
+// pisonet Quit is the meter gone and the desktop handed back. These are the three
+// places that could put one in front of a customer.
+
+test('a failing window is logged, never the Continue/Quit box', () => {
+  const program = fs.readFileSync(path.join(agentDir, 'src', 'Program.cs'), 'utf8');
+  const update = fs.readFileSync(path.join(agentDir, 'src', 'UpdateClient.cs'), 'utf8');
+  const settings = fs.readFileSync(path.join(agentDir, 'src', 'SettingsForm.cs'), 'utf8');
+  const native = fs.readFileSync(path.join(agentDir, 'src', 'Native.cs'), 'utf8');
+
+  assert.ok(program.includes('Application.ThreadException +='), 'a window error is taken, not offered as Continue/Quit');
+  assert.ok(program.includes('Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException)'));
+  assert.ok(program.includes('AppDomain.CurrentDomain.UnhandledException +='), 'a background thread is covered too');
+  assert.match(program, /public static void Tick\(\)\s*\{\s*try \{ Pump\(\); \}/, 'and a broken window cannot stop the clock');
+
+  // A MessageBox belongs to the thread that owns its parent. Reaching for the
+  // owner from the update worker is how "Error creating window handle" happened.
+  assert.ok(!settings.includes('FindForm()'), 'the update worker must not look for the owner window');
+  assert.ok(update.includes('ui.Invoke('), 'the confirmation box is put on the window\'s own thread');
+  assert.ok(!/MessageBox\.Show\(owner,/.test(update), 'never parented to another thread\'s window');
+
+  // A throw inside a low-level hook unwinds into user32, not into a form.
+  assert.match(native, /catch \(Exception err\) \{ Log\.Write\("admin hotkey failed/, 'the hook survives a throwing hotkey handler');
 });
 
 // -------------------------------------------------------------- admin wiring

@@ -580,6 +580,17 @@ const App = {
         traffic: { sessions: 0, download: 0, upload: 0 },
       };
 
+      // The coin machines' tally. The panel counts it (heartbeats for AirCoins,
+      // a short probe for a JuanFi box) and caches it, so the two-second tick
+      // below never waits on a vendo.
+      const vendos = summary.vendos || { total: 0, online: 0, offline: 0 };
+      const vendoColor = vendos.total === 0
+        ? 'var(--text-muted)'
+        : vendos.online === 0 ? 'var(--danger)' : vendos.offline > 0 ? 'var(--warning)' : 'var(--success)';
+      const vendoSub = vendos.total
+        ? `${vendos.total} registered · ${vendos.offline} offline`
+        : 'no sub-vendos registered';
+
       const memPct = serverInfo.memoryPercent;
       const diskPct = serverInfo.diskPercent;
       const cpuPct = serverInfo.cpuLoad;
@@ -685,6 +696,11 @@ const App = {
             <div class="stat-label">Hotspot Users Online</div>
             <div class="stat-value" data-stat="online-users" style="color:var(--success)">${stats.onlineUsers}</div>
             <div class="stat-sub" data-stat="online-sub">${summary.connectedRouters}/${summary.totalRouters} routers online</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Sub-vendos Online</div>
+            <div class="stat-value" data-stat="vendos" style="color:${vendoColor}">${vendos.online}</div>
+            <div class="stat-sub" data-stat="vendos-sub">${vendoSub}</div>
           </div>
           <div class="stat-card">
             <div class="stat-label">Total Sales</div>
@@ -793,12 +809,13 @@ const App = {
         if (routerInfoValues[3]) routerInfoValues[3].textContent = formatUptime(primaryRouter.systemInfo.uptime);
       }
 
+      const setStat = (key, text) => {
+        const node = content.querySelector(`[data-stat="${key}"]`);
+        if (node) node.textContent = text;
+      };
+
       const stats = summary.stats;
       if (stats) {
-        const setStat = (key, text) => {
-          const node = content.querySelector(`[data-stat="${key}"]`);
-          if (node) node.textContent = text;
-        };
         const sessions = stats.traffic.sessions;
         const sessionsLabel = `across ${sessions} session${sessions === 1 ? '' : 's'}`;
         setStat('online-users', stats.onlineUsers);
@@ -809,6 +826,22 @@ const App = {
         setStat('download-sub', sessionsLabel);
         setStat('upload', this.formatBytes(stats.traffic.upload));
         setStat('upload-sub', sessionsLabel);
+      }
+
+      // The vendo tally is counted and cached on the server, so it arrives with
+      // the same reply and costs this tick nothing.
+      const vendos = summary.vendos;
+      if (vendos) {
+        setStat('vendos', vendos.online);
+        setStat('vendos-sub', vendos.total
+          ? `${vendos.total} registered · ${vendos.offline} offline`
+          : 'no sub-vendos registered');
+        const node = content.querySelector('[data-stat="vendos"]');
+        if (node) {
+          node.style.color = vendos.total === 0
+            ? 'var(--text-muted)'
+            : vendos.online === 0 ? 'var(--danger)' : vendos.offline > 0 ? 'var(--warning)' : 'var(--success)';
+        }
       }
     } catch (err) {
       // silently ignore poll errors
@@ -2046,6 +2079,10 @@ const App = {
     }
   },
 
+  // Kept across tab switches and router changes so re-entering the list still
+  // shows the same slice of it.
+  _hotspotServerSearch: '',
+
   async loadHotspotServers(container) {
     const servers = await api.getHotspotServers(this.selectedRouterId);
 
@@ -2053,8 +2090,11 @@ const App = {
       <div class="settings-section">
         <div class="settings-section-header">
           <h4>Hotspot Servers</h4>
-          <div>
-            <button class="btn btn-primary btn-sm" onclick="App.showHotspotSetupWizard()" style="margin-right: 8px;">Hotspot Setup</button>
+          <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
+            <input type="search" id="hotspot-servers-search" class="form-control list-search-input" autocomplete="off"
+              placeholder="Search name, interface, pool or profile..." value="${this.escapeAttr(this._hotspotServerSearch || '')}"
+              oninput="App.searchList('_hotspotServerSearch','hotspot-servers-rows',this.value)">
+            <button class="btn btn-primary btn-sm" onclick="App.showHotspotSetupWizard()">Hotspot Setup</button>
             <button class="btn btn-primary btn-sm" onclick="App.showCreateServerModal()">Add Server</button>
           </div>
         </div>
@@ -2070,7 +2110,7 @@ const App = {
                 <th>Actions</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody id="hotspot-servers-rows">
               ${servers.length === 0 ? '<tr><td colspan="6" style="text-align:center;color:var(--text-muted)">No servers configured</td></tr>' : servers.map((s) => `
                 <tr>
                   <td>${this.escapeHtml(s.name || '-')}</td>
@@ -2089,6 +2129,8 @@ const App = {
         </div>
       </div>
     `;
+
+    this.applyTableSearch('hotspot-servers-rows', this._hotspotServerSearch);
   },
 
   async loadServerProfiles(container) {
@@ -3702,17 +3744,24 @@ const App = {
     catch (err) { this.toast(err.message, 'error'); }
   },
 
+  _vlanSearch: '',
+
   async loadVlanList(container) {
     const vlans = await api.getVlans(this.selectedRouterId);
     container.innerHTML = `
       <div class="settings-section">
         <div class="settings-section-header">
           <h4>VLAN</h4>
-          <button class="btn btn-primary btn-sm" onclick="App.showCreateVlanModal()">Add VLAN</button>
+          <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
+            <input type="search" id="vlan-search" class="form-control list-search-input" autocomplete="off"
+              placeholder="Search name, VLAN ID or interface..." value="${this.escapeAttr(this._vlanSearch || '')}"
+              oninput="App.searchList('_vlanSearch','vlan-rows',this.value)">
+            <button class="btn btn-primary btn-sm" onclick="App.showCreateVlanModal()">Add VLAN</button>
+          </div>
         </div>
         <div class="table-wrapper"><table>
           <thead><tr><th>Name</th><th>Type</th><th>MTU</th><th>Actual MTU</th><th>L2 MTU</th><th>VLAN ID</th><th>Interface</th><th>ARP</th><th>Status</th><th>Actions</th></tr></thead>
-          <tbody>
+          <tbody id="vlan-rows">
             ${vlans.length === 0 ? '<tr><td colspan="10" style="text-align:center;color:var(--text-muted)">No VLANs</td></tr>' : vlans.map((v) => `
               <tr>
                 <td>${this.escapeHtml(v.name || '-')}</td>
@@ -3734,6 +3783,8 @@ const App = {
         </table></div>
       </div>
     `;
+
+    this.applyTableSearch('vlan-rows', this._vlanSearch);
   },
 
   async showCreateVlanModal() {
@@ -4499,6 +4550,38 @@ const App = {
     }
   },
 
+  // Who burned a voucher. The MAC is the one thing that always identifies a
+  // customer's phone, and the hostname is what the shop called it - without
+  // either, a used row is only a code and a complaint cannot be matched to a
+  // device. Old codes say "not recorded" instead of leaving the cell blank.
+  voucherUsedByCell(voucher, showWhen) {
+    if (!voucher || !voucher.is_used) return '<span class="voucher-usedby-none">&mdash;</span>';
+    const used = voucher.used_by || {};
+    const mac = String(used.mac || '');
+    const host = String(used.hostname || '').trim();
+    const when = showWhen !== false && voucher.used_at ? this.shopTime(voucher.used_at) : '';
+
+    const identity = [];
+    if (mac) identity.push(`<code>${this.escapeHtml(mac)}</code>`);
+    if (host) identity.push(`<span class="voucher-usedby-host">${this.escapeHtml(host)}</span>`);
+
+    const meta = [];
+    if (mac || host) {
+      meta.push(used.online
+        ? '<span class="status-badge connected">online</span>'
+        : '<span class="status-badge disconnected">offline</span>');
+    }
+    if (when) meta.push(`<span class="voucher-usedby-when">${this.escapeHtml(when)}</span>`);
+
+    const title = [mac, host, used.ip ? `IP ${used.ip}` : '',
+      used.lastSeen ? `last seen ${this.shopTime(used.lastSeen)}` : ''].filter(Boolean).join(' · ');
+
+    return `<div class="voucher-usedby" title="${this.escapeAttr(title)}">
+      <div class="voucher-usedby-line">${identity.length ? identity.join(' ') : '<span class="voucher-usedby-none">not recorded</span>'}</div>
+      ${meta.length ? `<div class="voucher-usedby-meta">${meta.join('')}</div>` : ''}
+    </div>`;
+  },
+
   async loadRadiusVouchers(container) {
     const data = await api.getVouchers(this.selectedRouterId, { type: 'radius' });
     const vouchers = data.vouchers || [];
@@ -4550,6 +4633,7 @@ const App = {
               <th>Duration</th>
               <th>Price</th>
               <th>Status</th>
+              <th>Used by</th>
               <th>Created</th>
               <th>Actions</th>
             </tr>
@@ -4574,6 +4658,7 @@ const App = {
                   <td>${dur}</td>
                   <td>${price}</td>
                   <td>${statusBadge}</td>
+                  <td>${this.voucherUsedByCell(v)}</td>
                   <td>${created}</td>
                   <td>
                     <button class="btn btn-sm btn-danger" onclick="App.deleteVoucher(${v.id})">Delete</button>
@@ -4741,6 +4826,7 @@ const App = {
                   <th>Duration</th>
                   <th>Price</th>
                   <th>Status</th>
+                  <th>Used by</th>
                   <th>Created</th>
                   <th>Actions</th>
                 </tr>
@@ -4777,6 +4863,7 @@ const App = {
                         ${statusBadge}
                       </div>
                     </td>
+                    <td>${this.voucherUsedByCell(v)}</td>
                     <td>${new Date(v.created_at).toLocaleDateString()}</td>
                     <td>
                       <button class="btn btn-sm btn-danger" onclick="App.deleteVoucher(${v.id})">Delete</button>
@@ -5067,7 +5154,7 @@ const App = {
         <label class="pay-toggle" style="cursor:pointer">
           <span class="pay-toggle-text">
             <span class="pay-toggle-title">Auto-pause when a device goes offline</span>
-            <span class="pay-toggle-sub">Freezes the remaining paid time as soon as the phone drops off the hotspot. When it comes back the portal offers RESUME with exactly that balance. Off: the clock keeps running while the device is away.</span>
+            <span class="pay-toggle-sub">Freezes the remaining paid time once the phone has been gone from the hotspot for about 90 seconds, so roaming between SSIDs and quick re-logins never pause it. When it comes back the portal offers RESUME with exactly that balance. Off: the clock keeps running while the device is away.</span>
           </span>
           <input type="checkbox" id="radius-auto-pause" ${on ? 'checked' : ''}>
         </label>
@@ -5079,7 +5166,7 @@ const App = {
         </div>
 
         <p class="stat-sub" style="margin-top:1rem;line-height:1.55">
-          Covers RADIUS and coin-insert accounts. The check runs from the panel's 5-second device sync and only while the router is reachable, so a router outage never pauses the whole shop; a phone that leaves the hotspot is frozen on the next tick. Customers resume from the captive portal, so frozen time is never lost.
+          Covers RADIUS and coin-insert accounts. The check runs from the panel's 5-second device sync and only while the router is reachable, so a router outage never pauses the whole shop; a phone that leaves the hotspot is frozen once it has been gone for the grace window (90s by default, set AUTO_PAUSE_OFFLINE_GRACE_SEC to change it) and never while the same account is still online on another router. Customers resume from the captive portal, so frozen time is never lost.
         </p>
       </div>
     `;
@@ -8752,8 +8839,9 @@ Then join your network:
       btn.classList.toggle('active', btn.dataset.type === wanted);
     });
     // The Configuration / Sub-Vendo Devices switch is a JuanFi idea: its devices
-    // keep their own admin page. An AirCoins page already puts the machine
-    // selector and its settings side by side, so the second view shows nothing new.
+    // keep their own admin page. An AirCoins page already lists every machine as
+    // a card and opens its settings from there, so the second view shows nothing
+    // new.
     const viewTabs = document.querySelector('.subvendo-view-tabs');
     if (viewTabs) viewTabs.style.display = wanted === 'aircoins' ? 'none' : '';
     await this.loadSubVendoTab();
@@ -8772,7 +8860,11 @@ Then join your network:
     if (!container) return;
     container.innerHTML = '<div class="empty-state"><p>Loading...</p></div>';
     // AirCoins owns one page only, so both views of it would be identical.
+    // The JuanFi tab choice must not linger either: the claim, card and status
+    // pollers only run while it reads "config", and this side has no second
+    // tab to switch back with.
     if (this._subvendoType === 'aircoins') {
+      this._subvendoTab = 'config';
       await this.renderAirCoinsConfig(container);
       return;
     }
@@ -9144,8 +9236,15 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     this._airCoinsClaims = claims;
     const pending = this.renderAirCoinsClaims(claims);
 
-    const data = await api.nodemcuListDevices();
-    const devices = (data.devices || []).filter((d) => (d.firmwareType || 'juanfi') === 'aircoins');
+    // One call paints the whole page: every card needs its own machine's money
+    // and customers, and the same rows carry what Edit and Delete work from.
+    let devices = [];
+    try {
+      devices = (await api.nodemcuAirCoinsOverview()).devices || [];
+    } catch (err) {
+      container.innerHTML = `<div class="empty-state"><h3>Could not load the sub-vendos</h3><p>${this.escapeHtml(err.message)}</p></div>`;
+      return;
+    }
     this._nodemcuDevices = devices;
 
     if (!devices.length) {
@@ -9166,9 +9265,16 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
       return;
     }
 
-    if (!this._nodemcuSelectedId || !devices.find((d) => d.id === this._nodemcuSelectedId)) {
-      this._nodemcuSelectedId = devices[0].id;
+    // No machine open means the cards are the page. A selection that no longer
+    // exists - deleted from another tab - drops back to them instead of guessing.
+    if (this._nodemcuSelectedId && !devices.find((d) => d.id === this._nodemcuSelectedId)) {
+      this._nodemcuSelectedId = null;
     }
+    if (!this._nodemcuSelectedId) {
+      this.renderAirCoinsCards(container, devices, pending);
+      return;
+    }
+    const selected = devices.find((d) => d.id === this._nodemcuSelectedId);
 
     let payload;
     try {
@@ -9224,10 +9330,12 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
       <div class="subvendo-form">
         ${pending}
         <div style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;justify-content:space-between;margin-bottom:1rem">
-          <div style="display:flex;gap:.5rem;align-items:center">
-            <select id="aircoins-device-select" class="btn btn-outline" onchange="App.selectAirCoinsDevice(this.value)">
-              ${devices.map((d) => `<option value="${d.id}" ${d.id === this._nodemcuSelectedId ? 'selected' : ''}>${this.escapeHtml(d.name)} (${this.escapeHtml(d.ip)})</option>`).join('')}
-            </select>
+          <div style="display:flex;gap:.75rem;align-items:center;flex-wrap:wrap">
+            <button class="btn btn-sm btn-outline" onclick="App.closeAirCoinsDevice()">&larr; All vendos</button>
+            <div>
+              <div style="font-weight:600;font-size:1.05rem">${this.escapeHtml(selected ? selected.name : 'Vendo')}</div>
+              <div style="font-size:.78rem;opacity:.7">${this.escapeHtml(selected ? selected.ip : '')} · AirCoins vendo</div>
+            </div>
             <span id="aircoins-online-badge" class="status-badge ${online ? 'connected' : 'disconnected'}">${online ? 'Online' : 'Offline'}</span>
           </div>
           <div style="display:flex;gap:.5rem">
@@ -9435,6 +9543,135 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
 
     this.startAirCoinsClaimPoller();
     this.startAirCoinsStatusPoller(this._nodemcuSelectedId);
+  },
+
+  // The search box has to outlive the 5-second repaint: the poller only swaps
+  // the grid inside #aircoins-cards, so the typed query is kept here and
+  // applied again by renderAirCoinsCardsInner instead of vanishing with the cards.
+  _airCoinsSearch: '',
+
+  // The landing view: one card per machine. What matters here is watching the
+  // whole shop at once - a dropdown can only ever show one machine's takings,
+  // and the other boxes go unmonitored while it does. A card is a summary; its
+  // name opens the settings screen, which is unchanged.
+  renderAirCoinsCards(container, devices, pending) {
+    container.innerHTML = `
+      <div class="subvendo-form">
+        ${pending}
+        <div style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;justify-content:space-between;margin-bottom:.75rem">
+          <h4 style="margin:0">AirCoins Sub-vendos <span style="font-weight:400;opacity:.6">(${devices.length})</span></h4>
+          <div style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:center">
+            <input type="search" id="aircoins-search" class="form-control list-search-input" autocomplete="off"
+              placeholder="Search name, IP or firmware..." value="${this.escapeAttr(this._airCoinsSearch || '')}"
+              oninput="App.onAirCoinsSearch(this.value)">
+            <button class="btn btn-sm btn-primary" onclick="App.showAddNodeMcuDevice('aircoins')">Add Vendo</button>
+          </div>
+        </div>
+        <p style="font-size:.8rem;opacity:.7;margin:0 0 .75rem">
+          Click a machine's name to open its settings. Sales and customers are counted on the panel,
+          refreshed every 5 seconds.
+        </p>
+        <div id="aircoins-cards" class="aircoins-cards">${this.renderAirCoinsCardsInner(devices)}</div>
+      </div>
+    `;
+    this.startAirCoinsClaimPoller();
+    this.startAirCoinsCardsPoller();
+  },
+
+  // What the search box compares against: the two things printed on a card that
+  // identify a machine, plus the firmware, so "1.4" and "10.0.201.77" both find it.
+  airCoinsMatches(device, query) {
+    return [device.name, device.ip, device.firmwareVersion]
+      .some((field) => String(field || '').toLowerCase().indexOf(query) !== -1);
+  },
+
+  renderAirCoinsCardsInner(devices) {
+    const money = (v) => this.formatMoney(Number(v) || 0);
+    // The poller repaints this markup from the full device list, so the query is
+    // re-applied here rather than once at the call site.
+    const query = String(this._airCoinsSearch || '').trim().toLowerCase();
+    const shown = query ? devices.filter((d) => this.airCoinsMatches(d, query)) : devices;
+    // The shop's tally rides inside the grid: the 5-second poller swaps this
+    // markup, so the online/offline count can never drift from the cards under
+    // it the way a separately painted header would.
+    const onlineCount = shown.filter((d) => d.online).length;
+    const counts = `
+      <div class="aircoins-counts">
+        <span class="status-badge connected">${onlineCount} online</span>
+        <span class="status-badge disconnected">${shown.length - onlineCount} offline</span>
+        <span style="opacity:.6">${devices.length} vendo${devices.length === 1 ? '' : 's'} registered${query ? ` · ${shown.length} matching` : ''}</span>
+      </div>`;
+    if (!shown.length) {
+      return counts + `
+        <div class="empty-state" style="grid-column:1/-1">
+          <p>No sub-vendos match &ldquo;${this.escapeHtml(query)}&rdquo;.</p>
+        </div>`;
+    }
+    return counts + shown.map((d) => {
+      const live = d.summary || {};
+      const slot = live.slot;
+      const online = !!d.online;
+      const meta = [
+        d.ip,
+        d.firmwareVersion ? 'firmware ' + d.firmwareVersion : '',
+        d.lastSeen ? this.airCoinsAgo(d.lastSeen) : 'never reported',
+      ].filter(Boolean).map((bit) => this.escapeHtml(String(bit))).join(' · ');
+      const slotLine = slot
+        ? `<div style="font-size:.76rem;color:#ff9800">Slot open: ${money(slot.coins)} · closes in ${Math.max(0, Math.ceil((Number(slot.remainMs) || 0) / 1000))}s</div>`
+        : '';
+      return `
+        <div class="aircoins-card">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:.5rem">
+            <button class="aircoins-card-name" onclick="App.openAirCoinsDevice(${d.id})">${this.escapeHtml(d.name)}</button>
+            <span class="status-badge ${online ? 'connected' : 'disconnected'}">${online ? 'Online' : 'Offline'}</span>
+          </div>
+          <div class="aircoins-card-meta">${meta}</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:.5rem;margin-top:.15rem">
+            ${this.renderAirCoinsStat('Sales today', money(live.coinsToday), `${live.salesToday || 0} transactions`)}
+            ${this.renderAirCoinsStat('Online now', live.customersLive || 0, `${live.customersToday || 0} paid today`)}
+          </div>
+          ${slotLine}
+        </div>`;
+    }).join('');
+  },
+
+  // Typing repaints the grid alone - the claim banner, the header and the search
+  // box itself stay put, and the poller picks the same query up on its next tick.
+  onAirCoinsSearch(value) {
+    this._airCoinsSearch = value || '';
+    const grid = document.getElementById('aircoins-cards');
+    if (grid) grid.innerHTML = this.renderAirCoinsCardsInner(this._nodemcuDevices || []);
+  },
+
+  // The numbers on the cards move on their own, so the grid is re-read while it
+  // is on screen. Only the grid is replaced, and the timer dies with it: the
+  // first tick with no grid on the page clears it.
+  startAirCoinsCardsPoller() {
+    if (this._airCoinsCardsTimer) clearInterval(this._airCoinsCardsTimer);
+    this._airCoinsCardsTimer = setInterval(async () => {
+      const box = document.getElementById('aircoins-cards');
+      if (!box) {
+        clearInterval(this._airCoinsCardsTimer);
+        this._airCoinsCardsTimer = null;
+        return;
+      }
+      if (this.currentPage !== 'subvendo' || this._subvendoType !== 'aircoins' || this._nodemcuSelectedId) return;
+      try {
+        const devices = (await api.nodemcuAirCoinsOverview()).devices || [];
+        // The last machine can be deleted from another tab; the empty state
+        // belongs to the page, not to a grid, so hand it back.
+        if (!devices.length) {
+          this.loadSubVendoTab();
+          return;
+        }
+        const still = document.getElementById('aircoins-cards');
+        if (!still || this._nodemcuSelectedId) return;
+        this._nodemcuDevices = devices;
+        still.innerHTML = this.renderAirCoinsCardsInner(devices);
+      } catch (err) {
+        // a dropped poll is not worth a toast; the next one may work
+      }
+    }, 5000);
   },
 
   // Everything the status card shows, as one string, so the poller can swap the
@@ -9673,8 +9910,15 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     if (tbody) tbody.insertAdjacentHTML('beforeend', this.airCoinsRateRow(null));
   },
 
-  selectAirCoinsDevice(id) {
+  // Opening a machine is one click on its card; what opens is the settings
+  // screen this page has always shown, untouched.
+  openAirCoinsDevice(id) {
     this._nodemcuSelectedId = parseInt(id, 10);
+    this.loadSubVendoTab();
+  },
+
+  closeAirCoinsDevice() {
+    this._nodemcuSelectedId = null;
     this.loadSubVendoTab();
   },
 
@@ -9850,10 +10094,12 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
 
     let payload;
     let summary = { amount: 0, minutes: 0, sales: 0 };
+    let manifest = null;
     try {
-      [payload, summary] = await Promise.all([
+      [payload, summary, manifest] = await Promise.all([
         api.getCafeMachines(this.selectedRouterId),
         api.getCafeSummary(this.selectedRouterId, 1).catch(() => summary),
+        api.getCafeAgentManifest().catch(() => null),
       ]);
     } catch (err) {
       container.innerHTML = `<div class="empty-state"><p>Error: ${err.message}</p></div>`;
@@ -9863,6 +10109,9 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     this._cafeRates = payload.rates || [];
     this._cafeSettings = payload.settings || {};
     this._cafeCurrency = payload.settings?.currency || 'PHP';
+    // What the panel can hand out, so an agent column can say "this PC is behind".
+    this._cafeAgentVersion = manifest?.version || '';
+    this._cafeAgentSetup = !!(manifest && manifest.installer);
     const machines = payload.machines || [];
     // Kept so the Sell and Edit dialogs can name the desktop without a second call.
     this._cafeMachines = machines;
@@ -9959,7 +10208,24 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
 
   renderAgentCell(m) {
     if (!m.online) return '<span class="badge badge-offline">offline</span>';
-    return `<span class="badge badge-online">live</span> <span style="color:var(--text-muted);font-size:.85em">v${this.escapeHtml(m.agent_version || '?')}</span>`;
+    const running = String(m.agent_version || '');
+    const newest = String(this._cafeAgentVersion || '');
+    // The panel hands out one build; a PC on an older one is flagged here instead
+    // of only when somebody wonders why the lock screen looks different.
+    const behind = running && newest && newest !== '0.0.0' && this.cafeVersionLess(running, newest);
+    return `<span class="badge badge-online">live</span> <span style="color:var(--text-muted);font-size:.85em">v${this.escapeHtml(running || '?')}</span>`
+      + (behind ? ` <span class="badge badge-warning" title="This PC can update itself to ${this.escapeHtml(newest)} from its Settings tab">${this.escapeHtml(newest)} available</span>` : '');
+  },
+
+  cafeVersionLess(a, b) {
+    const left = String(a || '').split('.').map((p) => parseInt(p, 10) || 0);
+    const right = String(b || '').split('.').map((p) => parseInt(p, 10) || 0);
+    const length = Math.max(left.length, right.length);
+    for (let i = 0; i < length; i++) {
+      const diff = (left[i] || 0) - (right[i] || 0);
+      if (diff !== 0) return diff < 0;
+    }
+    return false;
   },
 
   renderCafeModeBadge(m) {
@@ -10363,6 +10629,19 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
           <input type="number" id="cafe-default-minutes" min="1" max="1440" value="${Number(s.default_minutes) || 60}">
         </div>
       </div>
+      <h4>Coin slot</h4>
+      <p style="margin-top:0;color:var(--text-muted)">What one coin is worth on the desktop. The agent reads the pulses and asks the panel to add time, so a coin is never lost mid-sale.</p>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Peso value of one coin</label>
+          <input type="number" id="cafe-coin-value" min="0.25" max="100" step="0.25" value="${Number(Number(s.coin_value).toFixed(2)) || 1}">
+        </div>
+        <div class="form-group">
+          <label>Minutes per coin</label>
+          <input type="number" id="cafe-coin-minutes" min="0" max="1440" value="${Math.round(Number(s.coin_minutes) || 0)}">
+          <small style="color:var(--text-muted)">Leave 0 to follow the first priced line above.</small>
+        </div>
+      </div>
       <button class="btn btn-primary" onclick="App.saveCafeRates()">Save Rates</button>
     `;
   },
@@ -10373,6 +10652,8 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
         rate_list: document.getElementById('cafe-rate-list').value,
         currency: document.getElementById('cafe-currency').value,
         default_minutes: document.getElementById('cafe-default-minutes').value,
+        coin_value: document.getElementById('cafe-coin-value').value,
+        coin_minutes: document.getElementById('cafe-coin-minutes').value,
       });
       this.toast('Rates saved', 'success');
       this.loadPisonetTab();
@@ -10396,13 +10677,19 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
       return;
     }
     container.innerHTML = `
-      <h4 style="margin-top:0">1. Put the agent on the desktop</h4>
-      <p>Run this in PowerShell on the PC, or download <code>JuanFiCafe.exe</code> and copy it there.</p>
+      <h4 style="margin-top:0">1. Install it on the desktop</h4>
+      <p>Download the setup, run it on the PC and pick <em>connect to this panel</em>. It installs <code>Aircoins_cafeclient.exe</code>${setup.version ? ` (v${this.escapeHtml(setup.version)})` : ''}, sets the admin hotkey and starts with Windows.
+        It also runs with no panel at all - rates and the sales log stay on that desktop.</p>
+      <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:1rem">
+        ${setup.installerUrl ? `<a class="btn btn-primary" href="${this.escapeHtml(setup.installerUrl)}">Download setup</a>` : ''}
+        <a class="btn btn-outline" href="/api/cafe/agent/download">Download Aircoins_cafeclient.exe only</a>
+      </div>
+      <p>Or pull it from the desktop itself with this line:</p>
       <div class="form-group">
         <input type="text" readonly style="width:100%;font-family:monospace" value="${this.escapeHtml(setup.installLine || '')}" onclick="this.select()">
       </div>
       <h4>2. Tell it where the panel is</h4>
-      <p>The agent looks for this panel on the LAN by itself. If a desktop is behind something that blocks that, drop a <code>config.ini</code> next to the exe:</p>
+      <p>The setup asks for the panel address. If a desktop is behind something that blocks the LAN search, or the agent was copied over by hand, drop a <code>config.ini</code> next to the exe:</p>
       <pre class="form-group" style="white-space:pre-wrap;margin:0;padding:.75rem">${this.escapeHtml(setup.configIni || '')}</pre>
       <h4>3. Add the desktop here</h4>
       <p>Press <strong>Add PC</strong> above. A desktop that has run the agent shows as <em>installed</em> and claims its own token, so nothing has to be typed on it.</p>
@@ -11774,6 +12061,10 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
       </tr>`;
   },
 
+  // Deleting a sale re-runs the whole report, so the operator's search is kept
+  // here and put back on the freshly painted table.
+  _airCoinsSalesSearch: '',
+
   async renderSalesReport() {
     const content = document.getElementById('page-content');
     const today = this.shopToday();
@@ -11850,6 +12141,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
         <td>${fmt(v.price)}</td>
         <td>${v.duration_minutes == null ? '—' : v.duration_minutes}</td>
         <td>${esc(this.shopTime(v.used_at))}</td>
+        <td>${this.voucherUsedByCell(v, false)}</td>
         <td>${esc(v.router_name || v.router_id)}</td>
       </tr>`).join('');
 
@@ -11926,7 +12218,10 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
       <div class="card" style="margin-top:1rem">
         <div class="card-header">
           <h3>${uiIcon('store')} AirCoins Coin Sales</h3>
-          <div style="display:flex;gap:0.5rem;align-items:center">
+          <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap">
+            ${airCoins.rows.length ? `<input type="search" id="aircoins-sales-search" class="form-control list-search-input" autocomplete="off"
+              placeholder="Search device, txn, MAC or status..." value="${this.escapeAttr(this._airCoinsSalesSearch || '')}"
+              oninput="App.searchList('_airCoinsSalesSearch','aircoins-sales-rows',this.value)">` : ''}
             <span class="status-badge connected">${airCoins.count} · ${fmt(airCoins.amount)}</span>
             ${airCoins.rows.length ? `<button class="btn btn-sm btn-outline" onclick="App.deleteAllAirCoinsSales()">Delete All (${esc(r.from)} → ${esc(r.to)})</button>` : ''}
           </div>
@@ -11934,7 +12229,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
         ${airCoinsRows ? `
         <table class="table">
           <thead><tr><th>Device</th><th>Txn</th><th>Credited to</th><th>Coins</th><th>Minutes</th><th>Status</th><th>When (UTC+8)</th><th></th></tr></thead>
-          <tbody>${airCoinsRows}</tbody>
+          <tbody id="aircoins-sales-rows">${airCoinsRows}</tbody>
         </table>
         <p style="color:var(--text-muted);font-size:0.75rem;margin:0.5rem 0 0">
           One row per coin slot: the transaction id is minted when the first coin lands and
@@ -11947,7 +12242,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
         <div class="card-header"><h3>${uiIcon('ticket')} Redeemed Vouchers</h3><span class="status-badge connected">${r.vouchers.count} · ${fmt(r.vouchers.amount)}</span></div>
         ${voucherRows ? `
         <table class="table">
-          <thead><tr><th>Code</th><th>Profile</th><th>Price</th><th>Minutes</th><th>Used At (UTC+8)</th><th>Router</th></tr></thead>
+          <thead><tr><th>Code</th><th>Profile</th><th>Price</th><th>Minutes</th><th>Used At (UTC+8)</th><th>Used by</th><th>Router</th></tr></thead>
           <tbody>${voucherRows}</tbody>
         </table>` : '<div class="empty-state"><p>No vouchers redeemed in this range.</p></div>'}
       </div>
@@ -11961,6 +12256,10 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
         </table>` : '<div class="empty-state"><p>No paid online payments in this range.</p></div>'}
       </div>
     `;
+
+    // Deleting a sale repaints everything above; put the coin-sales search back
+    // so the row that was being looked at does not reappear out of the list.
+    this.applyTableSearch('aircoins-sales-rows', this._airCoinsSalesSearch);
   },
 
   // Delete one coin sale from the ledger - a test sale or a mis-punch. Only the
@@ -12025,9 +12324,11 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
       ].map(q).join(','));
     });
     lines.push('');
-    lines.push(['REDEEMED VOUCHERS', 'Profile', 'Price', 'Minutes', 'Used At (UTC+8)', 'Router'].map(q).join(','));
+    lines.push(['REDEEMED VOUCHERS', 'Profile', 'Price', 'Minutes', 'Used At (UTC+8)', 'Used By MAC', 'Used By Host', 'Router'].map(q).join(','));
     (r.vouchers.rows || []).forEach((v) => {
-      lines.push([v.code, v.profile, v.price, v.duration_minutes, this.shopTime(v.used_at), v.router_name || v.router_id].map(q).join(','));
+      const used = v.used_by || {};
+      lines.push([v.code, v.profile, v.price, v.duration_minutes, this.shopTime(v.used_at),
+        used.mac || '', used.hostname || '', v.router_name || v.router_id].map(q).join(','));
     });
     lines.push('');
     lines.push(['AIRCOINS COIN SALES', 'Txn', 'Credited To', 'Coins', 'Minutes', 'Status', 'When (UTC+8)'].map(q).join(','));
@@ -13127,6 +13428,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
             <span class="chat-thread-time">${this.chatTime(t.last_message_at || t.created_at, true)}</span>
           </div>
           <div class="chat-thread-sub">${this.escapeHtml(t.router_name || (t.router_id ? `Router #${t.router_id}` : 'No router'))}</div>
+          <div class="chat-thread-net">${this.escapeHtml(this.chatNetworkLabel(t))}</div>
           <div class="chat-thread-preview">${this.escapeHtml(t.last_preview || 'No messages yet')}</div>
         </div>
         ${t.unread_admin ? `<span class="chat-thread-unread">${t.unread_admin > 99 ? '99+' : t.unread_admin}</span>` : ''}
@@ -13137,6 +13439,19 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     const mac = thread.mac || '';
     if (mac.indexOf('ip:') === 0) return mac.slice(3);
     return mac || `Thread #${thread.id}`;
+  },
+
+  // Where the customer physically sits: the sub-vendo serving their VLAN/DHCP
+  // network, plus the lease they came from. Without this a complaint is just a
+  // MAC, and the admin has to walk the whole shop to find the machine.
+  chatNetworkLabel(thread) {
+    const ip = thread.client_ip ? ` · client ${thread.client_ip}` : '';
+    const vendo = thread.vendo;
+    if (vendo) {
+      const guess = vendo.reason === 'router' || vendo.reason === 'only';
+      return `Sub-vendo: ${vendo.name}${vendo.ip ? ` (${vendo.ip})` : ''}${guess ? ' · unconfirmed' : ''}${ip}`;
+    }
+    return ip ? `Sub-vendo: unmapped${ip}` : 'Sub-vendo: not identified yet';
   },
 
   chatTime(value, withDate) {
@@ -13170,6 +13485,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
           <div>
             <h3>${this.escapeHtml(this.chatThreadLabel(thread))}</h3>
             <span>${this.escapeHtml(thread.router_name || (thread.router_id ? `Router #${thread.router_id}` : 'No router'))}</span>
+            <span class="chat-net-line">${this.escapeHtml(this.chatNetworkLabel(thread))}</span>
           </div>
         </div>
         <div class="chat-convo-actions">
@@ -13253,6 +13569,10 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
         if (signature !== this._chatSignature) this.paintChatMessages(messages);
         const local = (this._chatThreads || []).find((t) => t.id === this._chatActiveId);
         if (local) local.unread_admin = 0;
+        // The network line can change while the customer roams, so keep the
+        // open conversation's header in step with the fresh thread list.
+        const netLine = document.querySelector('.chat-convo-head .chat-net-line');
+        if (local && netLine) netLine.textContent = this.chatNetworkLabel(local);
       }
       this.refreshChatBadge();
     } catch (err) {
@@ -13449,6 +13769,56 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     const div = document.createElement('div');
     div.textContent = str;
     return div.innerHTML;
+  },
+
+  // escapeHtml() leaves double quotes alone, which would end a value="..." early
+  // if someone typed one into a search box.
+  escapeAttr(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  },
+
+  // A list search is kept on App so a repaint - a delete, a tab switch, the
+  // 5-second vendo poll - does not quietly clear what the operator typed.
+  searchList(key, tbodyId, value) {
+    this[key] = value || '';
+    this.applyTableSearch(tbodyId, this[key]);
+  },
+
+  // Narrow a table that is already on screen: rows only hide, nothing is
+  // re-fetched from the router or the panel. A notice row says when the search
+  // matched nothing, so an empty table is never mistaken for missing data.
+  applyTableSearch(tbodyId, query) {
+    const body = document.getElementById(tbodyId);
+    if (!body) return;
+    const table = body.closest('table');
+    const cols = (table && table.querySelectorAll('thead th').length) || 1;
+    const q = String(query || '').trim().toLowerCase();
+    let shown = 0;
+    body.querySelectorAll('tr').forEach((row) => {
+      if (row.hasAttribute('data-search-empty')) return;
+      const hit = !q || row.textContent.toLowerCase().indexOf(q) !== -1;
+      row.style.display = hit ? '' : 'none';
+      if (hit) shown++;
+    });
+    const notice = body.querySelector('tr[data-search-empty]');
+    if (q && shown === 0) {
+      if (notice) return;
+      const tr = document.createElement('tr');
+      tr.setAttribute('data-search-empty', '');
+      const td = document.createElement('td');
+      td.colSpan = cols;
+      td.className = 'list-search-empty';
+      td.textContent = `Nothing matches "${q}".`;
+      tr.appendChild(td);
+      body.appendChild(tr);
+    } else if (notice) {
+      notice.remove();
+    }
   },
 
   formatBytes(bytes) {

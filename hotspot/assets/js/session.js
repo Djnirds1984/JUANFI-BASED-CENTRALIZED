@@ -159,6 +159,20 @@
   }
 
   /*
+   * The panel answers with the token that owns this device. It is the one we
+   * sent, except when the duplicate-token cleanup folded our row into the row
+   * holding the account: adopt it so this browser keeps one identity.
+   */
+  function adoptToken(data) {
+    var t = data && data.token;
+    if (typeof t !== 'string' || !TOKEN_RE.test(t)) return;
+    if (t !== localGetToken()) {
+      localSetToken(t);
+      sendTokenToIframe(t);
+    }
+  }
+
+  /*
    * Roam restore: send token + new MAC to the panel. If the token matches a
    * known session, the panel rebinds and returns credentials + remaining time.
    */
@@ -171,7 +185,7 @@
 
     var body = { token: tok, mac: mac, ip: ip, server: server };
     return post('/session/restore', body, 6000)
-      .then(function (data) { return data || null; })
+      .then(function (data) { adoptToken(data); return data || null; })
       .catch(function () { return null; });
   }
 
@@ -186,7 +200,7 @@
       return post('/session/bind', {
         token: t, mac: mac, username: username, server: server, sessionTimeLeft: sessionTimeLeftSecs
       }, 6000)
-        .then(function (data) { return data || null; })
+        .then(function (data) { adoptToken(data); return data || null; })
         .catch(function () { return null; });
     });
   }

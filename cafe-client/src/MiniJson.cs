@@ -73,6 +73,11 @@ namespace JuanFiCafe
         private static string ReadStr(string s, ref int i)
         {
             StringBuilder sb = new StringBuilder();
+            // Every caller points at the opening quote. Stepping past it here is
+            // what makes the reader work at all: without it the first "key" came
+            // back empty, every object parsed to nothing, and the panel's answers
+            // - the token in them included - were silently discarded.
+            if (i < s.Length && s[i] == '"') i++;
             while (i < s.Length && s[i] != '"')
             {
                 if (s[i] == '\\' && i + 1 < s.Length)

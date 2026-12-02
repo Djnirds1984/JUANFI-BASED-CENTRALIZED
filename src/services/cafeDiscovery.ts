@@ -23,7 +23,7 @@ const ANSWER = 'JUANFI-CAFE-PANEL';
  * `Config.Version` equals this string; once a build is on the box, the manifest
  * version wins, so the reply always names the build actually on offer.
  */
-const AGENT_VERSION = '1.1.1';
+const AGENT_VERSION = '1.3.0';
 
 let socket: dgram.Socket | null = null;
 

@@ -801,6 +801,11 @@ function hideModal(id) {
 var COIN_WAIT_SECONDS = 60;
 var COIN_OPEN_TIMEOUT_MS = 7000;
 var coinDeadline = 0;
+// Once a coin has landed the 60s on screen belongs to the customer: the owner's
+// reply may still close the slot, but it must stop pulling the number back.
+var coinCountdownPinned = false;
+// Highest coin total seen in this dialog, so only a new coin restarts it.
+var coinTotalSeen = 0;
 var coinWaitTimer = null;
 
 function coinModalOpen() {
@@ -819,6 +824,9 @@ function renderCoinWait() {
 function startCoinWait(ms) {
 	var seconds = Math.round((parseInt(ms, 10) || 0) / 1000);
 	if (!(seconds > 0)) seconds = COIN_WAIT_SECONDS;
+	// A fresh dialog: coins counted before it opened are not new coins.
+	coinCountdownPinned = false;
+	coinTotalSeen = Math.max(0, parseInt(totalCoinReceived, 10) || 0);
 	coinDeadline = Date.now() + seconds * 1000;
 	renderCoinWait();
 	if (coinWaitTimer) return;
@@ -835,9 +843,29 @@ function startCoinWait(ms) {
 // Server truth wins, but a poll is only once a second: do not let rounding
 // jitter the number on screen.
 function syncCoinWait(remainMs) {
+	// After a restart the 60s on screen is the customer's window; the reply still
+	// closes the slot when the owner's own deadline runs out.
+	if (coinCountdownPinned) return;
 	var left = parseInt(remainMs, 10);
 	if (!(left > 0) || !coinDeadline) return;
 	if (Math.abs(Date.now() + left - coinDeadline) > 1200) coinDeadline = Date.now() + left;
+}
+
+// A coin just landed: put the seconds back to 60 and keep them there, so a
+// customer still feeding is not cut off mid-transaction.
+function restartCoinCountdown() {
+	coinDeadline = Date.now() + COIN_WAIT_SECONDS * 1000;
+	coinCountdownPinned = true;
+	renderCoinWait();
+}
+
+// The coin total only ever climbs inside a slot, so a rise is a coin that
+// landed - whether the owner priced it yet or is still holding the bank.
+function noteCoinTotal(total) {
+	var seen = parseInt(total, 10) || 0;
+	if (seen <= coinTotalSeen) return;
+	coinTotalSeen = seen;
+	restartCoinCountdown();
 }
 
 function stopCoinWait() {
@@ -935,6 +963,7 @@ function airCoinsCheck() {
 			syncCoinWait(data.remainTime);
 
 			totalCoinReceived = parseInt(data.totalCoin) || 0;
+			noteCoinTotal(totalCoinReceived);
 			document.getElementById('modalTotalCoin').textContent = String(totalCoinReceived);
 			document.getElementById('modalTotalTime').textContent = secondsToDhms(parseInt(data.timeAdded) || 0);
 			if (totalCoinReceived > 0) {
@@ -1365,6 +1394,7 @@ function checkCoin() {
 			if (data.status === 'true') {
 				totalCoinReceived = parseInt(data.totalCoin) || 0;
 				playCoinSound(coinDropSound, true);
+				noteCoinTotal(totalCoinReceived);
 				document.getElementById('modalTotalCoin').textContent = data.totalCoin;
 				document.getElementById('modalTotalTime').textContent = secondsToDhms(parseInt(data.timeAdded) || 0);
 				document.getElementById('coinCodeBlock').style.display = 'none';
@@ -1379,6 +1409,7 @@ function checkCoin() {
 				// time is what the countdown has to show.
 				syncCoinWait(data.remainTime);
 				totalCoinReceived = parseInt(data.totalCoin) || 0;
+				noteCoinTotal(totalCoinReceived);
 				if (totalCoinReceived > 0) {
 					document.getElementById('coinSaveBtn').disabled = false;
 					document.getElementById('coinSaveBtn').style.opacity = '1';

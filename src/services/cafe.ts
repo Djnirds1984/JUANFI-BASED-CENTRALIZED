@@ -383,9 +383,57 @@ export function pauseCafeMachine(routerId: number, id: number, mode: 'client' | 
 export async function releaseCafeMachine(routerId: number, id: number, operator = ''): Promise<any> {
   const machine = requireMachine(routerId, id);
   if (machine.mode !== 'admin') return machine;
-  // Deliberately still paused: the next customer has not paid yet, so the desktop
-  // goes back to the lock screen with whatever time was banked before the service.
+  const db = getDb();
+  const now = Date.now();
+  const banked = remainingSeconds(machine, now);
+  if (banked > 0) {
+    // The time in the bank was already paid for. Leaving the machine paused here
+    // is what made a laptop that had just been sold two hours sit on the lock
+    // screen showing 00:00: the desktop goes back on the clock it was sold.
+    db.prepare(
+      `UPDATE cafe_machines
+       SET running = 1, paused_at = NULL, expires_at = ?, mode = 'client', unlocked_at = NULL, updated_at = datetime('now')
+       WHERE id = ? AND router_id = ?`
+    ).run(sqlUtc(new Date(now + banked * 1000)), id, routerId);
+    logSession(routerId, id, 'released', 0, 0, 'customer clock resumed', operator);
+    return requireMachine(routerId, id);
+  }
+  // Nothing paid for: the next customer has not bought anything yet, so the
+  // desktop goes back to the lock screen and whatever was banked stays banked.
   return pauseCafeMachine(routerId, id, 'client', operator, 'released');
+}
+
+/**
+ * Start the clock on time that has already been paid for.
+ *
+ * There was a hole here that left a PC stuck: the shop added two hours (banked,
+ * meter stopped, mode client), the lock screen said "ask the counter to press
+ * Start", and Start only sold more minutes - so the time was there and no button
+ * anywhere spent it. This spends the bank and nothing else.
+ */
+export function useBankedCafeTime(routerId: number, id: number, operator = ''): any {
+  const db = getDb();
+  const machine = requireMachine(routerId, id);
+  if (machine.mode === 'admin') throw new CafeError(409, 'This desktop is open for service. Press Back to Service first.');
+  if (machine.running) return machine;
+  const now = Date.now();
+  const banked = remainingSeconds(machine, now);
+  if (banked <= 0) throw new CafeError(400, 'No paid time is held for this desktop.');
+  db.prepare(
+    `UPDATE cafe_machines
+     SET running = 1, paused_at = NULL, expires_at = ?, mode = 'client', unlocked_at = NULL, updated_at = datetime('now')
+     WHERE id = ? AND router_id = ?`
+  ).run(sqlUtc(new Date(now + banked * 1000)), id, routerId);
+  logSession(routerId, id, 'started', 0, 0, 'held time started', operator);
+  return requireMachine(routerId, id);
+}
+
+/** The same, for the PC itself: it may only start the machine its token names. */
+export function useBankedCafeTimeByToken(token: string): any {
+  const db = getDb();
+  const machine = db.prepare('SELECT id, router_id FROM cafe_machines WHERE token = ?').get(String(token || '')) as any;
+  if (!machine) throw new CafeError(404, 'Unknown machine token');
+  return useBankedCafeTime(Number(machine.router_id), Number(machine.id), 'agent');
 }
 
 /** Wipe the paid time: the shop is closing or the machine is being reset. */
@@ -446,9 +494,15 @@ export function noteAgentHello(input: { hostname?: string; ip?: string; mac?: st
        last_seen = datetime('now')`
   ).run(hostname || '?', ip, macKey ? prettyMac(macKey) : '', String(input.version || '').slice(0, 24));
 
-  const match = macKey
-    ? (db.prepare('SELECT id FROM cafe_machines WHERE mac_address = ? ORDER BY id LIMIT 1').get(prettyMac(macKey)) as any)
-    : (db.prepare('SELECT id FROM cafe_machines WHERE hostname <> \'\' AND hostname = ? ORDER BY id LIMIT 1').get(hostname) as any);
+  // The name is checked as well as the MAC. A laptop answers with whichever card
+  // it picked, so matching on the address alone left a PC the shop had just added
+  // showing up in the Add dialog again as if it had never been registered.
+  const match =
+    (db.prepare("SELECT id FROM cafe_machines WHERE mac_address <> '' AND mac_address = ? ORDER BY id LIMIT 1").get(prettyMac(macKey)) as any) ||
+    (hostname
+      ? (db.prepare("SELECT id FROM cafe_machines WHERE hostname <> '' AND hostname = ? ORDER BY id LIMIT 1").get(hostname) as any)
+      : null) ||
+    (ip ? (db.prepare("SELECT id FROM cafe_machines WHERE ip_address <> '' AND ip_address = ? ORDER BY id LIMIT 1").get(ip) as any) : null);
   if (match) db.prepare("UPDATE cafe_candidates SET added = 1, last_seen = datetime('now') WHERE hostname = ? OR mac_address = ?").run(hostname, prettyMac(macKey));
   return { known: !!match, machineId: match ? Number(match.id) : undefined };
 }
@@ -467,23 +521,33 @@ export function listCandidates(seconds = 300): any[] {
  * An agent that was installed before anybody added it has no token. Once the shop
  * adds the desktop, the PC picks its own token up here by proving it is the
  * machine the panel recorded - same MAC the router reported, or the same hostname
- * when no MAC is on file - so nobody has to type a 40-character string on a
+ * when the MAC differs - so nobody has to type a 40-character string on a
  * customer keyboard.
  *
- * Only a machine that has never phoned home can be claimed, which keeps a token
- * that is already in use from being handed to a second PC.
+ * A machine whose agent is answering right now is never handed out again, which
+ * keeps a token that is already in use from going to a second PC. A machine that
+ * has gone quiet can always take its own token back: reinstalling wipes
+ * config.ini, and "only a PC that has never phoned home could claim" left that
+ * one locked out of the time the shop had already sold it.
  */
 export function claimAgentMachine(input: { hostname?: string; ip?: string; mac?: string }): string | null {
   const db = getDb();
   const macKey = normalizeMac(input.mac);
   const ip = String(input.ip || '').trim();
   const hostname = String(input.hostname || '').trim().toLowerCase();
-  const unseen = db.prepare('SELECT * FROM cafe_machines WHERE last_seen IS NULL').all() as any[];
-  for (const machine of unseen) {
+  const machines = db.prepare('SELECT * FROM cafe_machines').all() as any[];
+  for (const machine of machines) {
     const recorded = normalizeMac(machine.mac_address);
-    if (recorded && macKey && recorded === macKey) return machine.token;
-    if (!recorded && hostname && String(machine.hostname || '').toLowerCase() === hostname) return machine.token;
-    if (!recorded && !hostname && ip && String(machine.ip_address || '').trim() === ip) return machine.token;
+    const macHit = !!recorded && !!macKey && recorded === macKey;
+    // A laptop reports whichever adapter it happened to pick: a ZeroTier, Hyper-V
+    // or VPN card answers with a made-up address, and the router recorded the real
+    // one. Insisting on the MAC left such a PC with no token for ever - it could
+    // never see the time the shop had just sold it, so the lock never went away.
+    const nameHit = !!hostname && String(machine.hostname || '').toLowerCase() === hostname;
+    const ipHit = !hostname && !!ip && String(machine.ip_address || '').trim() === ip;
+    if (!macHit && !nameHit && !ipHit) continue;
+    if (isOnline(machine)) return null;
+    return machine.token;
   }
   return null;
 }

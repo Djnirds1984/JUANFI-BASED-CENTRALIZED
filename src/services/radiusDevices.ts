@@ -1,6 +1,6 @@
 import { getDb } from '../database';
 import { config } from '../config';
-import { deviceMacKey, findDeviceAccount } from './activeDevices';
+import { createAccountLookup, deviceMacKey } from './activeDevices';
 
 /**
  * RADIUS > Devices: one row per physical device.
@@ -65,25 +65,37 @@ function loadContext(routerId: number): { rows: any[]; sessions: any[]; bindings
   return { rows, sessions, bindings, byId };
 }
 
-/** Same rule the 5s sync uses: the account is live on another controller. */
-function liveElsewhere(
+/**
+ * Same rule the 5s sync uses: the account is live on another controller.
+ *
+ * The lookup is built once per request. Asking per device meant one scan of
+ * device_sessions for every card on the page.
+ */
+function createElsewhereLookup(
   db: any,
   routerId: number,
-  macKeys: Set<string>,
-  username: string,
   graceSec: number
-): boolean {
+): (macKeys: Set<string>, username: string) => boolean {
   const fresh = new Date(Date.now() - Math.max(120, graceSec * 2) * 1000)
     .toISOString().replace('T', ' ').slice(0, 19);
   const rows = db.prepare(
     'SELECT mac_address, username FROM device_sessions WHERE router_id <> ? AND is_online = 1 AND last_seen >= ?'
   ).all(routerId, fresh) as any[];
 
-  return rows.some((row) => {
-    if (username && emptyToNull(row.username).toLowerCase() === username.toLowerCase()) return true;
+  const usernames = new Set<string>();
+  const macs = new Set<string>();
+  for (const row of rows) {
+    const name = emptyToNull(row.username).toLowerCase();
+    if (name) usernames.add(name);
     const key = deviceMacKey(row.mac_address);
-    return !!key && macKeys.has(key);
-  });
+    if (key) macs.add(key);
+  }
+
+  return (macKeys: Set<string>, username: string) => {
+    if (username && usernames.has(username.toLowerCase())) return true;
+    for (const key of macKeys) if (macs.has(key)) return true;
+    return false;
+  };
 }
 
 /**
@@ -202,14 +214,13 @@ function secondsLeft(account: any): number | null {
 function toDeviceRow(
   routerId: number,
   group: DeviceGroup,
-  bindingsBySession: Map<number, any[]>,
+  lookups: RequestLookups,
   graceSec: number,
-  nowMs: number,
-  db: any
+  nowMs: number
 ): any {
   const rep = representativeRow(group);
   const session = group.session;
-  const bindings = session ? (bindingsBySession.get(Number(session.id)) || []) : [];
+  const bindings = session ? (lookups.bindingsBySession.get(Number(session.id)) || []) : [];
   const macs = identityMacs(group, bindings);
   const currentMac = colonMac(session?.mac_address) || colonMac(rep?.mac_address) || (macs[0] || '');
   const macKeys = new Set(macs.map(deviceMacKey).filter(Boolean) as string[]);
@@ -217,10 +228,10 @@ function toDeviceRow(
   const isActive = group.rows.some((row) => row.status === 'active');
   const elsewhere = isActive
     ? false
-    : liveElsewhere(db, routerId, macKeys, username, graceSec);
+    : lookups.liveElsewhere(macKeys, username);
   const state = deviceState(group, { graceSec, nowMs, elsewhere });
   const hostname = emptyToNull(rep?.custom_hostname) || emptyToNull(rep?.hostname);
-  const account = findDeviceAccount({ router_id: routerId, mac_address: currentMac, user: username });
+  const account = lookups.accountFor({ router_id: routerId, mac_address: currentMac, user: username });
   const paid = secondsLeft(account);
 
   return {
@@ -267,6 +278,25 @@ function bindingsBySession(ctx: ReturnType<typeof loadContext>): Map<number, any
 
 const STATE_RANK: Record<RadiusDeviceState, number> = { online: 0, roaming: 1, offline: 2 };
 
+/** Lookups shared by every card of one request - built once, never per device. */
+interface RequestLookups {
+  bindingsBySession: Map<number, any[]>;
+  accountFor: (device: any) => any;
+  liveElsewhere: (macKeys: Set<string>, username: string) => boolean;
+}
+
+function requestLookups(
+  ctx: ReturnType<typeof loadContext>,
+  routerId: number,
+  graceSec: number
+): RequestLookups {
+  return {
+    bindingsBySession: bindingsBySession(ctx),
+    accountFor: createAccountLookup(routerId),
+    liveElsewhere: createElsewhereLookup(getDb(), routerId, graceSec),
+  };
+}
+
 export interface RadiusDeviceList {
   devices: any[];
   graceSec: number;
@@ -274,15 +304,14 @@ export interface RadiusDeviceList {
 }
 
 export function listRadiusDevices(routerId: number): RadiusDeviceList {
-  const db = getDb();
   const graceSec = config.autoPauseOfflineGraceSec || 90;
   const nowMs = Date.now();
   const ctx = loadContext(routerId);
   const groups = groupDevices(ctx);
-  const bindingsIndex = bindingsBySession(ctx);
+  const lookups = requestLookups(ctx, routerId, graceSec);
 
   const devices = [...groups.values()]
-    .map((group) => toDeviceRow(routerId, group, bindingsIndex, graceSec, nowMs, db))
+    .map((group) => toDeviceRow(routerId, group, lookups, graceSec, nowMs))
     .sort((a, b) => {
       const rank = STATE_RANK[a.state as RadiusDeviceState] - STATE_RANK[b.state as RadiusDeviceState];
       if (rank !== 0) return rank;
@@ -318,7 +347,8 @@ export function getRadiusDeviceDetail(routerId: number, key: string): any | null
   if (!group) return null;
 
   const rep = representativeRow(group);
-  const device = toDeviceRow(routerId, group, bindingsBySession(ctx), graceSec, nowMs, db);
+  const lookups = requestLookups(ctx, routerId, graceSec);
+  const device = toDeviceRow(routerId, group, lookups, graceSec, nowMs);
 
   const identityKeys = new Set(
     [
@@ -412,7 +442,7 @@ export function getRadiusDeviceDetail(routerId: number, key: string): any | null
     });
   }
 
-  const account = findDeviceAccount({
+  const account = lookups.accountFor({
     router_id: routerId,
     mac_address: device['mac-address'],
     user: device.user,

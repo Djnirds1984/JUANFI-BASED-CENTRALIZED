@@ -229,9 +229,13 @@ export function listActiveDevices(routerId: number): any[] {
     ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, last_seen DESC, id DESC
   `).all(routerId) as any[];
 
+  // Resolve accounts once for the whole list: findDeviceAccount() scans
+  // hotspot_users and device_macs, which is far too much per row.
+  const accountFor = createAccountLookup(routerId);
+
   return rows.map((row) => {
     const isActive = row.status === 'active';
-    const account = findDeviceAccount(row);
+    const account = accountFor(row);
     const expiry = account?.expiry_at ? Date.parse(String(account.expiry_at).replace(' ', 'T') + 'Z') : NaN;
     return {
       'access-mode': row.access_mode || 'normal',
@@ -310,27 +314,59 @@ function validateHostname(value: any): string {
   return value.trim();
 }
 
-export function findDeviceAccount(device: any): any {
+/**
+ * Batch form of findDeviceAccount(): load every hotspot account and MAC alias
+ * once, then resolve devices in memory. The per-device form needs three full
+ * table scans per call, which a device list multiplies by its row count on
+ * every poll.
+ */
+export function createAccountLookup(routerId: number): (device: any) => any {
   const db = getDb();
-  const mac = deviceMacKey(device.mac_address);
-  const alias = mac ? db.prepare(
-    "SELECT username FROM device_macs WHERE LOWER(REPLACE(REPLACE(mac_address, ':', ''), '-', '')) = ? LIMIT 1"
-  ).get(mac) as any : null;
-  const username = device.user || alias?.username || (mac ? mac.match(/.{2}/g)!.join(':') : '');
-  if (!username) return null;
-  const find = (name: string) => {
-    const userMac = deviceMacKey(name);
-    return db.prepare(`SELECT * FROM hotspot_users
-      WHERE LOWER(username) = LOWER(?)
-         OR (? <> '' AND LOWER(REPLACE(REPLACE(username, ':', ''), '-', '')) = ?)
-      ORDER BY CASE WHEN router_id = ? THEN 0 ELSE 1 END, id DESC LIMIT 1`
-    ).get(name, userMac, userMac, device.router_id) as any;
+  const users = db.prepare('SELECT * FROM hotspot_users').all() as any[];
+  const aliases = db.prepare('SELECT username, mac_address FROM device_macs').all() as any[];
+
+  // Same precedence as the SQL: this router first, then the newest account.
+  const prefer = (a: any, b: any) => {
+    if (!a) return b;
+    if (!b) return a;
+    const aHere = Number(a.router_id) === routerId ? 1 : 0;
+    const bHere = Number(b.router_id) === routerId ? 1 : 0;
+    if (aHere !== bHere) return aHere ? a : b;
+    return Number(b.id) > Number(a.id) ? b : a;
   };
-  const byMacKey = mac ? db.prepare(`SELECT * FROM hotspot_users
-      WHERE UPPER(REPLACE(REPLACE(username, ':', ''), '-', '')) = ?
-      ORDER BY CASE WHEN router_id = ? THEN 0 ELSE 1 END, id DESC LIMIT 1`
-    ).get(mac.toUpperCase(), device.router_id) as any : null;
-  return find(username) || (alias?.username ? find(alias.username) : null) || byMacKey;
+
+  const byName = new Map<string, any>();
+  const byMac = new Map<string, any>();
+  for (const row of users) {
+    const name = String(row.username == null ? '' : row.username).toLowerCase();
+    if (name) byName.set(name, prefer(byName.get(name), row));
+    const key = deviceMacKey(row.username);
+    if (key) byMac.set(key, prefer(byMac.get(key), row));
+  }
+
+  const aliasByMac = new Map<string, string>();
+  for (const row of aliases) {
+    const key = deviceMacKey(row.mac_address);
+    if (key && !aliasByMac.has(key)) aliasByMac.set(key, String(row.username || ''));
+  }
+
+  const pick = (name: string) => {
+    if (!name) return null;
+    const key = deviceMacKey(name);
+    return prefer(byName.get(String(name).toLowerCase()), key ? byMac.get(key) : null) || null;
+  };
+
+  return (device: any) => {
+    const mac = deviceMacKey(device?.mac_address);
+    const alias = mac ? aliasByMac.get(mac) || '' : '';
+    const username = device?.user || alias || (mac ? mac.match(/.{2}/g)!.join(':') : '');
+    if (!username) return null;
+    return pick(username) || (alias ? pick(alias) : null) || (mac ? byMac.get(mac) || null : null);
+  };
+}
+
+export function findDeviceAccount(device: any): any {
+  return createAccountLookup(Number(device?.router_id) || 0)(device);
 }
 
 export function createActiveDevice(routerId: number, data: any): any {

@@ -5,7 +5,7 @@ import crypto from 'crypto';
 import { getDb } from '../database';
 import { nodeMcuService, NodeMcuDevice } from '../services/nodemcu';
 import { authMiddleware } from '../middleware/auth';
-import { initSession } from '../services/deviceSessions';
+import { tokenForAccount } from '../services/deviceSessions';
 import { mikroTikService } from '../services/mikrotik';
 import { provisionSubVendo } from '../services/vendoProvision';
 import { loadDevices, saveDevices, findDevice, firmwareTypeOf } from '../services/deviceRegistry';
@@ -59,11 +59,14 @@ router.post('/coin-insert', (req: Request, res: Response) => {
     // Generate or reuse a permanent device session token for roaming support.
     // When the device browser loads the portal on another SSID, the token cookie
     // lets the panel restore the session even if the MAC has changed.
+    //
+    // The token belongs to the ACCOUNT: the vendo reports the username it just
+    // created (its MAC at that moment), so an existing token follows the device
+    // to this MAC instead of a new identity being minted per MAC.
     let token: string | null = null;
     if (mac) {
       try {
-        const result = initSession({ mac, ip: ip || '', server: '', routerId: router_id });
-        token = result.token;
+        token = tokenForAccount({ routerId: router_id, mac, username: username });
       } catch (err: any) {
         console.error('Failed to init device session token:', err.message);
       }

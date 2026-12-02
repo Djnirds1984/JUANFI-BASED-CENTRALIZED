@@ -28,10 +28,19 @@ namespace JuanFiCafe
         readonly NumericUpDown adminIdle = new NumericUpDown();
         readonly CheckBox autostart = new CheckBox();
         readonly CheckBox guard = new CheckBox();
+        readonly CheckBox lockOnStart = new CheckBox();
         readonly ComboBox hotkey = new ComboBox();
         readonly TextBox newPassword = new TextBox();
         readonly TextBox confirmPassword = new TextBox();
         readonly Label passwordState = new Label();
+
+        // Registration. The token used to live only in config.ini and in a detail
+        // line that said "token not registered", which told an owner nothing they
+        // could act on, so it gets a tab of its own - first, so opening Settings
+        // shows whether this PC is registered before anything else.
+        readonly Label registrationState = new Label();
+        readonly TextBox tokenBox = new TextBox();
+        bool tokenEdited;
 
         // Coin
         readonly ComboBox ports = new ComboBox();
@@ -77,7 +86,7 @@ namespace JuanFiCafe
             MinimizeBox = false;
             ShowInTaskbar = true;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(680, 640);
+            ClientSize = new Size(680, 684);
             BackColor = Page;
             TopMost = true;
 
@@ -101,6 +110,7 @@ namespace JuanFiCafe
             tabs.SetBounds(16, 110, 648, 428);
             tabs.Font = new Font("Segoe UI", 9.5f);
             Controls.Add(tabs);
+            BuildPanel(face);
             BuildGeneral(face);
             BuildCoin(face);
             BuildRates(face);
@@ -108,7 +118,17 @@ namespace JuanFiCafe
             BuildUpdates(face);
             BuildSales(face);
 
-            int by = 552;
+            // The way out. Everything above edits the timer and hands the PC back
+            // locked; this ends the timer, for an owner who wants the PC to be a
+            // plain PC again - or who is shut out of their own desktop.
+            Controls.Add(Make("Locked out of this PC?", bold, Accent, 20, 546, 310, 26));
+            Button free = MakeButton("Free this PC - stop the timer", 336, 542, 324, 34);
+            free.BackColor = Color.FromArgb(150, 40, 40);
+            free.ForeColor = Color.White;
+            free.Click += delegate { FreeThisPc(); };
+            Controls.Add(free);
+
+            int by = 596;
             Button save = MakeButton("Save", 20, by, 120, 38);
             save.BackColor = Color.FromArgb(36, 46, 70);
             save.ForeColor = Color.White;
@@ -150,7 +170,7 @@ namespace JuanFiCafe
             };
             Controls.Add(reveal);
 
-            probe.SetBounds(20, 600, 640, 26);
+            probe.SetBounds(20, 644, 640, 26);
             probe.Font = new Font("Segoe UI", 9f);
             probe.ForeColor = Dim;
             Controls.Add(probe);
@@ -158,6 +178,108 @@ namespace JuanFiCafe
             refresh.Interval = 1000;
             refresh.Tick += delegate { RefreshInfo(); };
             refresh.Start();
+        }
+
+        // ------------------------------------------------------------- free it
+
+        /// Says exactly what will be undone before it does it, because the owner
+        /// pressing this is often already shut out and cannot afford a surprise.
+        void FreeThisPc()
+        {
+            DialogResult answer = MessageBox.Show(this,
+                "Stop the timer and hand this whole desktop back?\r\n\r\n" +
+                "- the lock screen and the timer strip close at once\r\n" +
+                "- Task Manager, the desktop icons and the admin key are released\r\n" +
+                "- the timer stops until this PC restarts; start-up settings are left as they are\r\n\r\n" +
+                "Start it again with the Start menu shortcut, or by running the agent.",
+                "Free this PC", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (answer != DialogResult.Yes) return;
+            Agent.LeaveForDesktop();
+        }
+
+        // -------------------------------------------------------- registration
+
+        void BuildPanel(Font face)
+        {
+            TabPage page = NewPage("Registration");
+
+            registrationState.SetBounds(24, 18, 590, 80);
+            registrationState.AutoSize = false;
+            registrationState.Font = new Font("Segoe UI", 13f, FontStyle.Bold);
+            registrationState.ForeColor = Accent;
+            page.Controls.Add(registrationState);
+
+            page.Controls.Add(Make("Machine token (the panel hands this out; it is not a password)", face, Dim, 16, 108, 520, 22));
+            tokenBox.SetBounds(24, 132, 580, 26);
+            tokenBox.Font = new Font("Consolas", 9.5f);
+            tokenBox.BackColor = Field;
+            tokenBox.ForeColor = Color.White;
+            tokenBox.BorderStyle = BorderStyle.FixedSingle;
+            tokenBox.TextChanged += delegate { tokenEdited = tokenBox.Text.Trim() != Config.Token; };
+            page.Controls.Add(tokenBox);
+
+            Button claim = MakeButton("Claim now", 24, 170, 150, 36);
+            claim.BackColor = Color.FromArgb(36, 46, 70);
+            claim.ForeColor = Color.White;
+            claim.Click += delegate { ClaimNow(); };
+            page.Controls.Add(claim);
+
+            Button useTyped = MakeButton("Use the token above", 182, 170, 180, 36);
+            useTyped.BackColor = Page;
+            useTyped.ForeColor = Dim;
+            useTyped.Click += delegate { UseTypedToken(); };
+            page.Controls.Add(useTyped);
+
+            Label help = Make(
+                "Claim now asks the panel for this PC's token and keeps whatever comes back - nothing has to be typed. " +
+                "The answer appears at the bottom of this window.\r\n\r\n" +
+                "If it says the panel does not know this PC, add it on the Pisonet page with Add PC, using the name and " +
+                "MAC shown at the top, then press Claim now again. Typing the token the panel shows (the row's ... menu, " +
+                "Show machine token) and pressing Use the token above is the manual way in.",
+                new Font("Segoe UI", 9f), Dim, 20, 222, 600, 130);
+            help.AutoSize = false;
+            page.Controls.Add(help);
+        }
+
+        /// Reports what the panel said in words, because "not registered" alone left
+        /// an owner guessing whether the problem was the PC, the network or the shop.
+        void ClaimNow()
+        {
+            Cursor = Cursors.WaitCursor;
+            try
+            {
+                probe.Text = "Asking the panel...";
+                probe.ForeColor = Dim;
+                string answer = Agent.ClaimToken();
+                probe.Text = answer;
+                probe.ForeColor = Config.Token.Length > 0 ? Accent : Color.FromArgb(255, 120, 120);
+                if (Config.Token.Length > 0) Agent.ApplyConfigChanges();
+                tokenEdited = false;
+                RefreshInfo();
+            }
+            finally
+            {
+                Cursor = Cursors.Default;
+            }
+        }
+
+        void UseTypedToken()
+        {
+            string typed = tokenBox.Text.Trim();
+            if (typed.Length == 0)
+            {
+                probe.Text = "Paste the panel's token into the box first.";
+                probe.ForeColor = Color.FromArgb(255, 120, 120);
+                return;
+            }
+            Config.Token = typed;
+            Config.Save();
+            Log.Write("token typed in from the settings window");
+            Agent.ApplyConfigChanges();
+            tokenEdited = false;
+            probe.Text = "Token saved. The panel now knows this PC.";
+            probe.ForeColor = Accent;
+            RefreshInfo();
         }
 
         // ------------------------------------------------------------- general
@@ -206,8 +328,16 @@ namespace JuanFiCafe
             guard.Text = "Block Task Manager while locked";
             guard.ForeColor = Color.White;
             guard.Font = face;
-            guard.SetBounds(24, 300, 320, 24);
+            guard.SetBounds(24, 300, 280, 24);
             page.Controls.Add(guard);
+
+            // What the setup turns on: the overlay is up from the first second,
+            // even on a panel PC the shop has not added yet.
+            lockOnStart.Text = "Lock this PC at startup";
+            lockOnStart.ForeColor = Color.White;
+            lockOnStart.Font = face;
+            lockOnStart.SetBounds(316, 300, 250, 24);
+            page.Controls.Add(lockOnStart);
 
             page.Controls.Add(Make("Admin password on this PC", face, Dim, 16, 334, 300, 22));
             newPassword.SetBounds(24, 356, 180, 26);
@@ -456,6 +586,7 @@ namespace JuanFiCafe
             adminIdle.Value = Clamp(adminIdle, Config.GetInt("AdminIdle", 0));
             autostart.Checked = Config.GetFlag("AutoStart", true);
             guard.Checked = Config.GetFlag("Guard", true);
+            lockOnStart.Checked = Config.GetFlag("LockOnStart", true);
             hotkey.Text = Native.Hotkey.Text;
 
             FillPorts();
@@ -510,7 +641,26 @@ namespace JuanFiCafe
             detailLine.Text = "host " + Config.Hostname + "    mac " + Config.MacAddress + "    ip " + Config.LocalIp +
                               "\r\nmode " + (Config.ServerMode ? "connected to a panel" : "standalone") +
                               "    agent " + Config.Version +
-                              "    token " + (string.IsNullOrEmpty(token) ? "not registered" : token);
+                              "    token " + (string.IsNullOrEmpty(token) ? "none - see the Registration tab" : token);
+
+            // The tab, not the detail line, is where an owner finds out whether the
+            // panel has this PC: it says which of the two things is missing.
+            if (!Config.ServerMode)
+            {
+                registrationState.ForeColor = Dim;
+                registrationState.Text = "STANDALONE\r\nThis PC keeps its own prices; there is no panel to register with.";
+            }
+            else if (Config.Token.Length > 0)
+            {
+                registrationState.ForeColor = Color.FromArgb(120, 220, 150);
+                registrationState.Text = "REGISTERED\r\nThe panel knows this PC and can sell it time from the Pisonet page.";
+            }
+            else
+            {
+                registrationState.ForeColor = Accent;
+                registrationState.Text = "NOT REGISTERED YET\r\nNo token here. Add this PC on the Pisonet page, or press Claim now.";
+            }
+            if (!tokenEdited && tokenBox.Text != Config.Token) tokenBox.Text = Config.Token;
 
             passwordState.Text = "Password " + AdminAuth.Describe +
                                  (Config.ServerMode ? "; the panel's password is the fallback." : ".");
@@ -669,6 +819,7 @@ namespace JuanFiCafe
             Config.Set("AutoOff", ((int)autoOff.Value).ToString(CultureInfo.InvariantCulture));
             Config.Set("AdminIdle", ((int)adminIdle.Value).ToString(CultureInfo.InvariantCulture));
             Config.Set("Guard", guard.Checked ? "1" : "0");
+            Config.Set("LockOnStart", lockOnStart.Checked ? "1" : "0");
             Config.Set("AdminHotkey", hotkey.Text.Trim());
 
             Config.Set("CoinPort", ports.Text.Trim());

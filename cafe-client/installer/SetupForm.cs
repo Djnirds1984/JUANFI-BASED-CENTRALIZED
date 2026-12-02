@@ -366,7 +366,7 @@ namespace AirCoinsSetup
             if (error != null)
             {
                 install.Text = "Try again";
-                SetStatus("Could not install: " + error, Bad);
+                SetStatus("Problem: " + error, Bad);
                 return;
             }
 

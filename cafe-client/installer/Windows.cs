@@ -139,16 +139,30 @@ namespace AirCoinsSetup
             }
         }
 
-        public static void Launch(string exe)
+        public static string Launch(string exe)
+        {
+            return Launch(exe, "");
+        }
+
+        /// The setup starts the agent itself, and it starts it locked: --lock is
+        /// how the desktop is blocked from the second the technician presses Done.
+        /// Returns null on success, or why Windows refused - a setup that quietly
+        /// fails to start the meter is the worst outcome for a cafe PC.
+        public static string Launch(string exe, string args)
         {
             try
             {
                 ProcessStartInfo start = new ProcessStartInfo(exe);
                 start.WorkingDirectory = Path.GetDirectoryName(exe);
+                if (!string.IsNullOrEmpty(args)) start.Arguments = args;
                 start.UseShellExecute = true;
                 Process.Start(start);
+                return null;
             }
-            catch { }
+            catch (Exception err)
+            {
+                return err.Message;
+            }
         }
     }
 

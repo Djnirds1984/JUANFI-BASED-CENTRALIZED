@@ -32,6 +32,8 @@ import {
   setAdminPassword,
   startCafeSession,
   updateCafeMachine,
+  useBankedCafeTime,
+  useBankedCafeTimeByToken,
 } from '../services/cafe';
 
 const router = Router();
@@ -154,6 +156,25 @@ router.post('/agent/unlock', async (req: Request, res: Response) => {
   try {
     const result = await agentUnlock(token, String(req.body?.password || ''));
     res.status(result.ok ? 200 : 401).json(result.ok ? result : { error: result.error });
+  } catch (error) {
+    fail(res, error);
+  }
+});
+
+/**
+ * The PC asks to start the time the shop already sold it. Nothing is charged:
+ * this only turns the meter on for time that is already in the bank, which is
+ * what the lock screen's USE MY TIME button calls.
+ */
+router.post('/agent/use-time', (req: Request, res: Response) => {
+  const token = agentToken(req);
+  if (!token) {
+    res.status(400).json({ error: 'X-Cafe-Token is required' });
+    return;
+  }
+  try {
+    const machine = useBankedCafeTimeByToken(token);
+    res.json(machineState(machine, getCafeSettings(Number(machine.router_id))));
   } catch (error) {
     fail(res, error);
   }
@@ -379,6 +400,17 @@ router.post('/router/:routerId/cafe/machines/:id/start', async (req: Request, re
     const routerId = parseInt(req.params.routerId);
     const minutes = Number(req.body?.minutes);
     const machine = await startCafeSession(routerId, parseInt(req.params.id), minutes, Number(req.body?.amount) || 0, req.user?.username || '');
+    res.json({ machine, state: machineState(machine, getCafeSettings(routerId)) });
+  } catch (error) {
+    fail(res, error);
+  }
+});
+
+/** Start time the shop has already sold, without selling any more. */
+router.post('/router/:routerId/cafe/machines/:id/use-time', (req: Request, res: Response) => {
+  try {
+    const routerId = parseInt(req.params.routerId);
+    const machine = useBankedCafeTime(routerId, parseInt(req.params.id), req.user?.username || '');
     res.json({ machine, state: machineState(machine, getCafeSettings(routerId)) });
   } catch (error) {
     fail(res, error);

@@ -2779,11 +2779,13 @@ tr:has(.voucher-disabled) .voucher-status-icon {
   text-align: right;
 }
 
-tr.radius-row-offline td {
+/* Dim a stale row as a whole: opacity on every td gave the table thousands of
+   separate stacking contexts and made scrolling a 700-row list stutter. */
+tr.radius-row-offline {
   opacity: 0.6;
 }
 
-tr.radius-row-offline:hover td {
+tr.radius-row-offline:hover {
   opacity: 0.85;
 }
 

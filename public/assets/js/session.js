@@ -188,13 +188,24 @@
       .catch(function () { return null; });
   }
 
+  // The panel always answers with the token that owns the device. It is the
+  // same one we sent, except when the duplicate-token cleanup folded our row
+  // into the row that carries the account: adopt whatever it names, so this
+  // browser keeps exactly one identity from then on.
+  function adoptToken(data) {
+    var t = data && data.token;
+    if (typeof t !== 'string' || !TOKEN_RE.test(t)) return;
+    if (t !== localGetToken()) localSetToken(t);
+    mirrorTokenToIframe(t);
+  }
+
   function restore(mac, ip, server) {
     if (!configured()) return Promise.resolve(null);
     var tok = localGetToken();
     if (!tok) return Promise.resolve(null);
     var body = { token: tok, mac: mac, ip: ip, server: server, routerId: currentRouterId() };
     return post('/session/restore', body, 6000)
-      .then(function (data) { return data || null; })
+      .then(function (data) { adoptToken(data); return data || null; })
       .catch(function () { return null; });
   }
 
@@ -206,7 +217,7 @@
         token: t, mac: mac, username: username, server: server,
         sessionTimeLeft: sessionTimeLeftSecs, routerId: currentRouterId(),
       }, 6000)
-        .then(function (data) { return data || null; })
+        .then(function (data) { adoptToken(data); return data || null; })
         .catch(function () { return null; });
     });
   }

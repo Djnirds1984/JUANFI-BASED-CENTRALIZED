@@ -1145,6 +1145,11 @@ class ApiClient {
     return this.post(`/cafe/router/${routerId}/cafe/machines/${id}/start`, data);
   }
 
+  // Turns the meter on for time the shop already sold. Needs no minutes.
+  async useCafeTime(routerId, id) {
+    return this.post(`/cafe/router/${routerId}/cafe/machines/${id}/use-time`);
+  }
+
   async lockCafeMachine(routerId, id) {
     return this.post(`/cafe/router/${routerId}/cafe/machines/${id}/lock`);
   }

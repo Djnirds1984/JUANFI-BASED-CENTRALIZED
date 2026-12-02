@@ -257,55 +257,84 @@ namespace JuanFiCafe
             catch { }
         }
 
+        const string SystemPolicyKey = @"Software\Microsoft\Windows\CurrentVersion\Policies\System";
+        const string ExplorerPolicyKey = @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
+
         /// Task Manager is the one thing a locked customer could otherwise use to
-        /// end the agent, so it is switched off for the duration and restored after.
-        /// Ctrl+Alt+Del itself cannot be intercepted by any user-mode program -
-        /// that is why the auto-off countdown exists.
-        public static void SetTaskManagerBlocked(bool blocked)
+        /// end the agent, so it is closed for as long as the meter reads zero.
+        ///
+        /// This is done by closing the window itself, not with the DisableTaskMgr
+        /// policy. Everything under ...\CurrentVersion\Policies is readable but not
+        /// writable by the account that runs the shop, so that value went in only
+        /// while the setup had handed the agent an administrator token - and could
+        /// then never be taken back at logon. A PC whose Task Manager stayed dead
+        /// forever, ticked or unticked, is exactly what that produced.
+        public static void CloseTaskManager()
         {
-            foreach (RegistryHive hive in new RegistryHive[] { RegistryHive.CurrentUser, RegistryHive.LocalMachine })
+            Process[] running;
+            try { running = Process.GetProcessesByName("taskmgr"); }
+            catch (Exception err)
+            {
+                Log.Write("could not look for Task Manager: " + err.Message);
+                return;
+            }
+            foreach (Process one in running)
             {
                 try
                 {
-                    using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default))
-                    using (RegistryKey key = baseKey.CreateSubKey(
-                        @"Software\Microsoft\Windows\CurrentVersion\Policies\System", true))
-                    {
-                        if (key == null) continue;
-                        if (blocked) key.SetValue("DisableTaskMgr", 1, RegistryValueKind.DWord);
-                        else if (key.GetValue("DisableTaskMgr") != null) key.DeleteValue("DisableTaskMgr", false);
-                    }
+                    if (!one.HasExited) one.Kill();
                 }
-                catch { }
+                catch (Exception err)
+                {
+                    Log.Write("could not close Task Manager: " + err.Message);
+                }
+                finally
+                {
+                    try { one.Dispose(); } catch { }
+                }
             }
         }
 
-        public static void HideShellNoise(bool hidden)
+        /// Gives back everything an older build switched off through policy. The
+        /// agent can only do half of it - the Policies keys need an administrator -
+        /// so the setup calls the same cleanup while it is still elevated.
+        public static void ReleaseLockDown()
         {
-            // Hiding the desktop icons and the Run dialog keeps a customer from
-            // clicking their way into something while the meter reads zero.
-            foreach (RegistryHive hive in new RegistryHive[] { RegistryHive.CurrentUser })
+            foreach (RegistryHive hive in new RegistryHive[] { RegistryHive.LocalMachine, RegistryHive.CurrentUser })
             {
-                try
+                ClearPolicy(hive, SystemPolicyKey, "DisableTaskMgr");
+                ClearPolicy(hive, ExplorerPolicyKey, "NoDesktop");
+                ClearPolicy(hive, ExplorerPolicyKey, "NoRun");
+            }
+        }
+
+        static void ClearPolicy(RegistryHive hive, string path, string name)
+        {
+            try
+            {
+                using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default))
                 {
-                    using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default))
-                    using (RegistryKey key = baseKey.CreateSubKey(
-                        @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", true))
+                    // Read before asking to write. Requesting write access to a key
+                    // that is merely readable fails on every start, and on a healthy
+                    // machine there is nothing to clear in the first place.
+                    using (RegistryKey probe = baseKey.OpenSubKey(path, false))
                     {
-                        if (key == null) continue;
-                        if (hidden)
-                        {
-                            key.SetValue("NoDesktop", 1, RegistryValueKind.DWord);
-                            key.SetValue("NoRun", 1, RegistryValueKind.DWord);
-                        }
-                        else
-                        {
-                            if (key.GetValue("NoDesktop") != null) key.DeleteValue("NoDesktop", false);
-                            if (key.GetValue("NoRun") != null) key.DeleteValue("NoRun", false);
-                        }
+                        if (probe == null || probe.GetValue(name) == null) return;
+                    }
+                    using (RegistryKey key = baseKey.OpenSubKey(path, true))
+                    {
+                        if (key == null) return;
+                        key.DeleteValue(name, false);
                     }
                 }
-                catch { }
+            }
+            catch (Exception err)
+            {
+                // Expected when the agent is not elevated: only an administrator can
+                // write these keys. Say so by name, so the log explains a PC that
+                // still has Task Manager or the icons switched off.
+                Log.Write(name + " is still set in " + hive + ": " + err.Message +
+                          " - the setup clears it when run as administrator");
             }
         }
 

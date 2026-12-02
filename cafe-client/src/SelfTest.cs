@@ -60,6 +60,7 @@ namespace JuanFiCafe
             Expect(report, ref failures, "mode selection", ModeSelection);
             Expect(report, ref failures, "version comparison", VersionOrder);
             Expect(report, ref failures, "admin hotkey parsing", Hotkeys);
+            Expect(report, ref failures, "panel reply parsing", PanelReply);
 
             try { Directory.Delete(sandbox, true); }
             catch { }
@@ -310,6 +311,37 @@ namespace JuanFiCafe
 
             Hotkey onlyModifiers = Hotkey.Parse("Ctrl+Alt");
             if (onlyModifiers.Key != 0x7B) return "a modifier-only value did not keep F12: " + onlyModifiers.Describe();
+            return null;
+        }
+
+        // -------------------------------------------------------------- panel
+
+        /// The panel is the only thing that knows this PC has time left, and every
+        /// answer it gives is read through MiniJson. A reader that cannot see a key
+        /// turns a paid-for machine into a lock screen showing no time - which is
+        /// precisely what the shop reports as "the time was added but it stayed
+        /// locked". These are the two replies the agent lives on.
+        static string PanelReply()
+        {
+            Dictionary<string, object> hello = MiniJson.ParseObject(
+                "{\"ok\":true,\"known\":true,\"machineId\":4,\"token\":\"fe76011c2784bf9944c88314ecd0b201d94eb558\"}");
+            if (hello.Count != 4) return "the hello reply parsed to " + hello.Count + " keys";
+            string token = MiniJson.Str(hello, "token", "");
+            if (token.Length != 40) return "the token came back as [" + token + "]";
+            if (MiniJson.Int(hello, "machineId", 0) != 4) return "machineId was lost";
+
+            Dictionary<string, object> state = MiniJson.ParseObject(
+                "{\"locked\":false,\"mode\":\"client\",\"secondsLeft\":14239,\"name\":\"PC-1\",\"rateText\":\"1 Hour#60#20\",\"paused\":false}");
+            if (MiniJson.Bool(state, "locked", true)) return "a running machine was read as locked";
+            if (MiniJson.Int(state, "secondsLeft", 0) != 14239) return "seconds left was lost";
+            if (MiniJson.Str(state, "rateText", "") != "1 Hour#60#20") return "the rate list was lost";
+
+            Dictionary<string, object> outer = MiniJson.ParseObject("{\"a\":{\"b\":\"c\"}}");
+            object nested;
+            if (!outer.TryGetValue("a", out nested)) return "a nested object was lost";
+            Dictionary<string, object> inner = nested as Dictionary<string, object>;
+            if (inner == null) return "a nested object did not parse to an object";
+            if (MiniJson.Str(inner, "b", "") != "c") return "a nested value was lost";
             return null;
         }
     }

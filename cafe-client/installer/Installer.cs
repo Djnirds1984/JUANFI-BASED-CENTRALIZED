@@ -32,7 +32,7 @@ namespace AirCoinsSetup
         /// other key the shop already had rides along after them untouched.
         static readonly string[] Order = new string[]
         {
-            "Mode", "Server", "Token", "Interval", "Guard", "AutoOff", "AutoStart", "AdminIdle",
+            "Mode", "Server", "Token", "Interval", "Guard", "LockOnStart", "AutoOff", "AutoStart", "AdminIdle",
             "AdminHotkey", "AdminHash", "ShopName", "InsertMessage", "Wallpaper",
             "TimerSide", "TimerTop", "Rates",
             "CoinPort", "CoinBaud", "CoinValue", "CoinPulse", "CoinDebounceMs",
@@ -53,6 +53,9 @@ namespace AirCoinsSetup
 
                 report("Stopping any agent that is already running");
                 Processes.StopAgents();
+
+                report("Clearing any leftover lock-out policy");
+                HealPolicies();
 
                 report("Unpacking " + Paths.ExeName);
                 byte[] payload = Payload.Bytes("Payload.exe");
@@ -78,8 +81,18 @@ namespace AirCoinsSetup
 
                 if (options.Launch)
                 {
-                    report("Starting the agent");
-                    Processes.Launch(exe);
+                    // --lock: the desktop is the shop's from this second, whether
+                    // or not the panel has heard of this PC yet.
+                    report("Starting the agent, locked");
+                    string refused = Processes.Launch(exe, "--lock");
+                    if (refused != null)
+                    {
+                        return "Windows would not start the agent: " + refused;
+                    }
+                    // Starting is not running. An agent that dies on its first
+                    // tick leaves the set-up looking fine and the meter off.
+                    string died = AgentDeath(exe);
+                    if (died != null) return died;
                 }
 
                 report("Done");
@@ -93,6 +106,64 @@ namespace AirCoinsSetup
             {
                 return err.Message;
             }
+        }
+
+        /// An older build wrote the Task Manager policy machine-wide, from the
+        /// elevated first run the setup itself starts, and could never take it back
+        /// once the agent was running as a normal user: Task Manager stayed
+        /// disabled for good and unticking the box did nothing. The setup is the
+        /// one process here with administrator rights, so it clears those
+        /// leftovers on every install and upgrade. The agent re-applies them the
+        /// moment a locked PC needs them.
+        static void HealPolicies()
+        {
+            string[] policies = new string[]
+            {
+                @"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+                @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+            };
+            string[] values = new string[] { "DisableTaskMgr", "NoDesktop", "NoRun" };
+
+            foreach (Microsoft.Win32.RegistryHive hive in new Microsoft.Win32.RegistryHive[]
+                     { Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryHive.CurrentUser })
+            {
+                foreach (string policy in policies)
+                {
+                    try
+                    {
+                        using (Microsoft.Win32.RegistryKey baseKey =
+                               Microsoft.Win32.RegistryKey.OpenBaseKey(hive, Microsoft.Win32.RegistryView.Default))
+                        using (Microsoft.Win32.RegistryKey key = baseKey.OpenSubKey(policy, true))
+                        {
+                            if (key == null) continue;
+                            foreach (string name in values)
+                            {
+                                if (key.GetValue(name) == null) continue;
+                                key.DeleteValue(name, false);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        /// A running process is the only proof the meter is on. Waits a few
+        /// seconds, because a window that cannot be created fails immediately.
+        static string AgentDeath(string exe)
+        {
+            string name = Path.GetFileNameWithoutExtension(exe);
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                Thread.Sleep(300);
+                try
+                {
+                    if (System.Diagnostics.Process.GetProcessesByName(name).Length > 0) return null;
+                }
+                catch { }
+            }
+            return "the agent started and stopped at once. Open " + Paths.DataFolder +
+                   "\\agent.log to see why, then start " + exe + " by hand.";
         }
 
         /// A running agent holds its own exe open for a moment after being killed,
@@ -167,6 +238,7 @@ namespace AirCoinsSetup
             Fill(map, "CoinDebounceMs", "80");
             Fill(map, "Interval", "3");
             Fill(map, "Guard", "1");
+            Fill(map, "LockOnStart", "1");
             Fill(map, "AutoOff", "0");
             Fill(map, "AutoUpdate", "0");
 
@@ -262,6 +334,12 @@ namespace AirCoinsSetup
                 RegistryStuff.RemoveAutostart();
                 RegistryStuff.RemoveUninstallEntry();
                 Shortcuts.Remove();
+
+                // Nothing is left to undo these afterwards: the agent is gone, so
+                // Task Manager, the Run dialog and the desktop icons have to be
+                // given back here or the PC stays crippled for good.
+                report("Giving Task Manager and the desktop back");
+                HealPolicies();
 
                 report("Removing the program files");
                 string self = Path.GetFullPath(System.Reflection.Assembly.GetExecutingAssembly().Location);

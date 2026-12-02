@@ -11,6 +11,12 @@ import { config } from '../config';
  * binding. When the phone roams to another SSID of the hotspot system the
  * portal posts the token + new MAC, we re-bind, kick the old live session and
  * restore the remaining time by setting `limit-uptime` on the hotspot user.
+ *
+ * The token IS the device: every path that meets a device (portal init, credit,
+ * the 5s sync, pause) has to reuse the token it already owns. Minting one per
+ * MAC handed a phone whose MAC changes - randomized MAC, another SSID - a
+ * second identity carrying a copy of its own balance, and the browser kept a
+ * third one: the paid time then sat on rows the device never logged in with.
  */
 
 const TOKEN_BYTES = 24; // 192-bit token -> 48 hex chars
@@ -127,17 +133,95 @@ function freeMac(routerId: number, mac: string, exceptSessionId: number): void {
   }
 }
 
+/**
+ * Make `session` the owner of `mac`, recording the MAC it walks away from.
+ *
+ * Every path that already knows which token belongs to a device (the token the
+ * browser presented, the token of its account, the live connection in the 5s
+ * sync) calls this: the token stays, only the MAC binding moves. `username` is
+ * only ever filled in when the row has none - a MAC-like name must not replace
+ * the paid identity, or the next restore loses the account.
+ */
+function adoptMac(session: any, opts: {
+  routerId: number;
+  mac: string;
+  server?: string;
+  username?: string;
+  reason: string;
+  now: string;
+}): void {
+  const db = getDb();
+  const oldMac = normalizeMac(session.mac_address);
+  const rebind = !!opts.mac && opts.mac !== oldMac;
+
+  const apply = db.transaction(() => {
+    if (rebind) {
+      freeMac(opts.routerId, opts.mac, session.id);
+      db.prepare(
+        `UPDATE device_sessions SET mac_address = ?, previous_mac = ?,
+           hotspot_server = COALESCE(NULLIF(?, ''), hotspot_server),
+           last_rebind_at = ?, last_seen = ? WHERE id = ?`
+      ).run(opts.mac, oldMac || null, opts.server || '', opts.now, opts.now, session.id);
+      db.prepare(
+        'INSERT INTO session_bindings (session_id, old_mac, new_mac, hotspot_server, reason) VALUES (?, ?, ?, ?, ?)'
+      ).run(session.id, oldMac, opts.mac, opts.server || '', opts.reason);
+    } else {
+      db.prepare(
+        `UPDATE device_sessions SET hotspot_server = COALESCE(NULLIF(?, ''), hotspot_server), last_seen = ? WHERE id = ?`
+      ).run(opts.server || '', opts.now, session.id);
+    }
+    if (opts.username && !session.username) {
+      db.prepare('UPDATE device_sessions SET username = ? WHERE id = ?').run(opts.username, session.id);
+    }
+  });
+  apply();
+
+  if (rebind) {
+    session.mac_address = opts.mac;
+    session.previous_mac = oldMac;
+  }
+  if (opts.username && !session.username) session.username = opts.username;
+}
+
+/**
+ * A row folded into another one by the duplicate-token heal keeps its token so
+ * a browser that still holds it is not logged out: send it to the row that now
+ * carries the account.
+ */
+function resolveCanonicalSession(session: any): any | null {
+  if (!session || session.status !== 'merged') return session || null;
+  return findSessionByUsername(String(session.username || ''), session.router_id) || session;
+}
+
 export interface SessionInitResult {
   token: string;
   created: boolean;
 }
 
-/** First visit of a device: issue (or reuse) its permanent token. */
-export function initSession(params: { mac: any; ip?: string; server?: string; routerId?: number }): SessionInitResult {
+/**
+ * First visit of a device: issue (or reuse) its permanent token.
+ *
+ * `token` is the one the browser already holds. When it is valid the device is
+ * simply re-bound to the MAC it shows up with and the SAME token comes back -
+ * a second token would be a second identity with its own copy of the balance.
+ */
+export function initSession(params: {
+  mac: any;
+  ip?: string;
+  server?: string;
+  routerId?: number;
+  token?: any;
+}): SessionInitResult {
   const db = getDb();
   const routerId = params.routerId || 1;
   const mac = normalizeMac(params.mac);
   const now = nowStamp();
+
+  const presented = resolveCanonicalSession(getSessionByToken(params.token));
+  if (presented) {
+    adoptMac(presented, { routerId, mac, server: params.server, reason: 'token-rebind', now });
+    return { token: presented.session_token, created: false };
+  }
 
   if (mac) {
     const existing = db
@@ -166,6 +250,45 @@ export function initSession(params: { mac: any; ip?: string; server?: string; ro
   }
 
   return { token, created: true };
+}
+
+/**
+ * The token that owns an account, re-bound to the MAC the device is on now.
+ *
+ * Server-side credits know the account, not the browser: attach the time to the
+ * token that already tracks that account (the one the browser holds) instead of
+ * minting one for the current MAC. Falls back to a fresh token only for a
+ * device that owns neither.
+ */
+export function tokenForAccount(params: {
+  routerId?: number;
+  mac: any;
+  username?: string;
+  server?: string;
+}): string {
+  const db = getDb();
+  const routerId = params.routerId || 1;
+  const mac = normalizeMac(params.mac);
+  const username = String(params.username || '').trim();
+
+  if (username) {
+    // Prefer the row that already owns this MAC - that is the token /session/init
+    // hands this browser - then whatever the device was last online with.
+    const existing = db.prepare(
+      `SELECT * FROM device_sessions
+       WHERE router_id = ? AND username <> '' AND UPPER(username) = UPPER(?)
+         AND status <> 'merged'
+       ORDER BY CASE WHEN mac_address = ? THEN 0 ELSE 1 END,
+                is_online DESC, last_seen DESC, id DESC
+       LIMIT 1`
+    ).get(routerId, username, mac) as any;
+    if (existing) {
+      adoptMac(existing, { routerId, mac, server: params.server, reason: 'credit', now: nowStamp() });
+      return existing.session_token;
+    }
+  }
+
+  return initSession({ mac, server: params.server, routerId }).token;
 }
 
 /** Look up a session by its (never expiring) token. */
@@ -202,12 +325,14 @@ export function findSessionByUsername(username: string, routerId?: number): any 
       ? db
           .prepare(
             `SELECT * FROM device_sessions WHERE username = ? AND router_id = ?
+               AND status <> 'merged'
              ORDER BY is_online DESC, last_seen DESC, id DESC LIMIT 5`
           )
           .all(name, routerId)
       : db
           .prepare(
             `SELECT * FROM device_sessions WHERE username = ?
+               AND status <> 'merged'
              ORDER BY is_online DESC, last_seen DESC, id DESC LIMIT 5`
           )
           .all(name)
@@ -232,7 +357,9 @@ export async function restoreSession(params: {
   server?: string;
   routerId?: number;
 }): Promise<RestoreResult> {
-  const session = getSessionByToken(params.token);
+  // The browser may still present a token that the duplicate-token heal folded
+  // into another row: follow it to the row that now owns the account.
+  const session = resolveCanonicalSession(getSessionByToken(params.token));
   if (!session) return { restore: false, reason: 'unknown-token' };
   if (!session.username) return { restore: false, reason: 'never-logged-in' };
 
@@ -491,10 +618,10 @@ export function bindSession(params: {
   const now = nowStamp();
   const incomingToken = isValidToken(params.token) ? String(params.token) : null;
 
-  let session = incomingToken ? getSessionByToken(incomingToken) : null;
+  let session = incomingToken ? resolveCanonicalSession(getSessionByToken(incomingToken)) : null;
   if (!session && mac) {
     session = db
-      .prepare('SELECT * FROM device_sessions WHERE router_id = ? AND mac_address = ?')
+      .prepare("SELECT * FROM device_sessions WHERE router_id = ? AND mac_address = ? AND status <> 'merged'")
       .get(routerId, mac) as any;
   }
   // STRICT token+MAC binding: a different device presenting the same voucher
@@ -819,7 +946,7 @@ export function syncSessionsWithDevices(routerId: number, live: any[]): void {
     // Respect the unique (router_id, mac_address) index: if a row already owns
     // this MAC under this router, adopt/refresh it instead of inserting a dup.
     const existing = db
-      .prepare('SELECT id FROM device_sessions WHERE router_id = ? AND mac_address = ?')
+      .prepare("SELECT id FROM device_sessions WHERE router_id = ? AND mac_address = ? AND status <> 'merged'")
       .get(routerId, mac) as any;
     if (existing) {
       db.prepare(
@@ -829,6 +956,29 @@ export function syncSessionsWithDevices(routerId: number, live: any[]): void {
            last_seen = ? WHERE id = ?`
       ).run(String(conn.server || ''), String(conn.user || ''), now, existing.id);
       continue;
+    }
+
+    // The account already owns a token (the one the browser carries). Minting a
+    // second one here is how a phone collected a copy of its own balance under
+    // every MAC it used - adopt the account's token and just move its MAC.
+    const user = String(conn.user || '').trim();
+    if (user) {
+      const owned = db
+        .prepare(
+          `SELECT * FROM device_sessions WHERE router_id = ? AND username <> ''
+             AND UPPER(username) = UPPER(?) AND status <> 'merged'
+           ORDER BY is_online DESC, last_seen DESC, id DESC LIMIT 1`
+        )
+        .get(routerId, user) as any;
+      if (owned) {
+        adoptMac(owned, { routerId, mac, server: String(conn.server || ''), reason: 'sync-adopt', now });
+        db.prepare(
+          `UPDATE device_sessions SET is_online = 1, status = 'active',
+             hotspot_server = COALESCE(NULLIF(?, ''), hotspot_server), last_seen = ?
+           WHERE id = ?`
+        ).run(String(conn.server || ''), now, owned.id);
+        continue;
+      }
     }
 
     const left = mikrotikTimeToSeconds(conn['session-time-left']);

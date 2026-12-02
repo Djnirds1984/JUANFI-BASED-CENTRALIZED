@@ -65,7 +65,7 @@ router.get('/token-frame', (_req: Request, res: Response) => {
 (function(){
   var COOKIE_NAME='juanfi_sid';
   var TOKEN_RE=/^[a-f0-9]{48}$/;
-  var TEN_YEARS=3650;
+  var TOKEN_DAYS=365;
 
   function getCookie(n){
     var eq=n+'=';var ca=document.cookie.split(';');
@@ -79,13 +79,28 @@ router.get('/token-frame', (_req: Request, res: Response) => {
     var e='';if(d){var t=new Date();t.setTime(t.getTime()+d*24*60*60*1000);e='; expires='+t.toUTCString();}
     document.cookie=n+'='+(v||'')+e+'; path=/; SameSite=Lax';
   }
+  // One token per device: this cookie IS the device identity. It is renewed on
+  // every visit (a year at a time) and never replaced by a second token.
+  function readToken(){
+    var t=getCookie(COOKIE_NAME);
+    if(!t||!TOKEN_RE.test(t)){
+      try{t=window.localStorage.getItem(COOKIE_NAME);}catch(e){}
+    }
+    return t&&TOKEN_RE.test(t)?t:null;
+  }
+  function saveToken(t){
+    if(!t||!TOKEN_RE.test(t))return;
+    setCookie(COOKIE_NAME,t,TOKEN_DAYS);
+    try{window.localStorage.setItem(COOKIE_NAME,t);}catch(e){}
+  }
 
   window.addEventListener('message',function(e){
     var d=e.data||{};
     if(!e.source)return;
     if(d.type==='get-token'){
-      var tok=getCookie(COOKIE_NAME);
-      if(tok&&TOKEN_RE.test(tok)){
+      var tok=readToken();
+      if(tok){
+        setCookie(COOKIE_NAME,tok,TOKEN_DAYS);
         e.source.postMessage({type:'token',token:tok},'*');
       }else if(d.mac){
         var X=new XMLHttpRequest();
@@ -94,13 +109,13 @@ router.get('/token-frame', (_req: Request, res: Response) => {
         X.onload=function(){
           try{
             var r=JSON.parse(X.responseText);
-            if(r&&r.token){setCookie(COOKIE_NAME,r.token,TEN_YEARS);e.source.postMessage({type:'token',token:r.token},'*');}
+            if(r&&r.token){saveToken(r.token);e.source.postMessage({type:'token',token:r.token},'*');}
           }catch(ex){}
         };
-        X.send(JSON.stringify({mac:d.mac,ip:d.ip||'',server:d.server||'',routerId:d.routerId||''}));
+        X.send(JSON.stringify({token:'',mac:d.mac,ip:d.ip||'',server:d.server||'',routerId:d.routerId||''}));
       }
     }else if(d.type==='set-token'){
-      if(d.token&&TOKEN_RE.test(d.token))setCookie(COOKIE_NAME,d.token,TEN_YEARS);
+      saveToken(d.token);
     }
   });
   if(window.parent!==window)window.parent.postMessage({type:'token-frame-ready'},'*');
@@ -110,6 +125,8 @@ router.get('/token-frame', (_req: Request, res: Response) => {
 });
 
 // POST /api/session/init - first visit: issue (or reuse) the permanent token
+// The browser's own token is passed along whenever it has one, so a device that
+// merely changed MAC (randomized MAC, another SSID) keeps its single token.
 router.post('/init', (req: Request, res: Response) => {
   try {
     const mac = normalizeBodyMac(req.body?.mac);
@@ -120,6 +137,7 @@ router.post('/init', (req: Request, res: Response) => {
 
     const result = initSession({
       mac,
+      token: req.body?.token,
       ip: req.body?.ip,
       server: req.body?.server,
       routerId: parseInt(req.body?.routerId || '1', 10) || 1,

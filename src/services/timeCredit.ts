@@ -1,5 +1,5 @@
 import { mikroTikService } from './mikrotik';
-import { initSession, bindSession, mikrotikTimeToSeconds } from './deviceSessions';
+import { tokenForAccount, bindSession, mikrotikTimeToSeconds } from './deviceSessions';
 import { purgeLocalDeviceUsers } from './activeDevices';
 
 /*
@@ -179,9 +179,14 @@ export function creditMacAccount(db: any, routerId: number, macNoColon: string, 
   return { expiryAt, hadRemaining, accountUsername };
 }
 
-// Bind a permanent roaming session token to this MAC + account (server side)
-// so the panel DB holds the mac+token+time binding even if the portal's own
-// bind never runs. On roam, /session/restore finds it and restores the time.
+// Bind the permanent roaming token to this MAC + account (server side) so the
+// panel DB holds the mac+token+time binding even if the portal's own bind never
+// runs. On roam, /session/restore finds it and restores the time.
+//
+// The token comes from the ACCOUNT, not the MAC: a credit minted a fresh token
+// for whatever MAC the device was on, so one phone ended up holding several
+// copies of the same balance and the browser kept a different one. Minting here
+// only happens for a device that owns no token at all.
 export function bindMacToken(routerId: number, macNoColon: string, accountUsername: string, expiryAt: string): void {
   try {
     const macColon = macNoColon.toLowerCase().match(/.{2}/g)?.join(':') || '';
@@ -190,8 +195,8 @@ export function bindMacToken(routerId: number, macNoColon: string, accountUserna
       Math.floor((new Date(expiryAt.replace(' ', 'T') + 'Z').getTime() - Date.now()) / 1000)
     );
     if (macColon) {
-      const init = initSession({ mac: macColon, ip: '', server: '', routerId });
-      bindSession({ token: init.token, mac: macColon, username: accountUsername, sessionTimeLeft: tokenRemaining, routerId });
+      const token = tokenForAccount({ routerId, mac: macColon, username: accountUsername });
+      bindSession({ token, mac: macColon, username: accountUsername, sessionTimeLeft: tokenRemaining, routerId });
       console.log(`mac-credit: bound session token for ${macColon} -> ${accountUsername} (remaining ${tokenRemaining}s)`);
     }
   } catch (bindErr: any) {

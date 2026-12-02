@@ -38,6 +38,9 @@ namespace JuanFiCafe
                 }
 
                 Config.Load();
+                // The setup passes --lock: whatever this PC was before, it starts today
+                // with the desktop in the shop's hands, not the customer's.
+                Agent.LockOnBoot = Array.IndexOf(args, "--lock") >= 0;
                 if (updated) Log.Write("now running the updated build " + Config.Version);
 
                 // First run is the moment to make ourselves survive a reboot: after a
@@ -80,7 +83,7 @@ namespace JuanFiCafe
         /// One line in agent.log, stack included, and the agent carries on. The
         /// pump is still running, so whatever the failing window was is rebuilt on
         /// the next tick instead of asking the shop owner to choose Quit.
-        static void ReportFailure(string where, Exception problem)
+        internal static void ReportFailure(string where, Exception problem)
         {
             Log.Write(where + " exception, still running: " +
                       (problem == null ? "(no detail)" : problem.ToString()));
@@ -115,9 +118,22 @@ namespace JuanFiCafe
             pump.Interval = 400;
             pump.Tick += delegate { Agent.Tick(); };
             pump.Start();
-            Agent.Init();
-            Agent.Restore();
-            Agent.Wake();
+            // No window is built here. Windows.Forms wants the message loop that
+            // Application.Run has not started yet, and a form created from this
+            // constructor failed with "Error creating window handle" and took the
+            // whole agent down with it - a meter that is not running at all.
+            // Restore() only decides the phase; the first tick puts it on screen.
+            // Startup must never be fatal either, whatever else goes wrong here.
+            try
+            {
+                Agent.Init();
+                Agent.Restore();
+                Agent.Wake();
+            }
+            catch (Exception err)
+            {
+                Program.ReportFailure("startup", err);
+            }
         }
 
         protected override void SetVisibleCore(bool value)
@@ -130,8 +146,7 @@ namespace JuanFiCafe
         {
             pump.Stop();
             Native.RemoveHooks();
-            Native.SetTaskManagerBlocked(false);
-            Native.HideShellNoise(false);
+            Native.ReleaseLockDown();
             CoinSerial.Stop();
             base.OnFormClosed(e);
         }
@@ -158,8 +173,13 @@ namespace JuanFiCafe
         static string lastError = "";
         static int lockedSince;
         static bool powerAsked;
-        static bool promptOpen;
-        static bool choiceOpen;
+        static bool loginOpen;
+        static bool adminSurface;
+        /// Set by Restore(): the first overlay is built by the pump, never by the
+        /// controller's constructor, which runs before any message loop exists.
+        static bool bootSurface;
+        static string pendingAction = "unlock";
+        static bool notEnrolled;
         static BlockForm blockForm;
         static TimerForm timerForm;
         static SettingsForm settingsForm;
@@ -170,6 +190,10 @@ namespace JuanFiCafe
         static string ratesFrom = "\u0000";
         static string panelRates = "";
         static string pendingPassword = "";
+
+        /// Set by the setup through --lock, so a fresh install is a locked desktop
+        /// from its first second rather than a desktop with an agent on it.
+        public static bool LockOnBoot;
 
         static readonly ManualResetEvent wake = new ManualResetEvent(false);
         static string lastViewKey = "";
@@ -209,6 +233,18 @@ namespace JuanFiCafe
             CoinSerial.Pulse += delegate(int count) { Marshal(delegate { HandleCoin(count); }); };
             CoinSerial.Start();
             Log.Write("agent " + Config.Version + " starting in " + (ServerMode ? "server" : "standalone") + " mode");
+            // Whether a window is even possible is the first question to ask when a
+            // PC "installs but does not run": a session with no desktop cannot draw.
+            Log.Write("session " + System.Diagnostics.Process.GetCurrentProcess().SessionId +
+                      ", interactive=" + Environment.UserInteractive +
+                      ", screen " + SystemInformation.VirtualScreen.Width + "x" +
+                      SystemInformation.VirtualScreen.Height);
+            // Whatever an older build left switched off through policy is undone
+            // here, before anything is locked, so Task Manager and the desktop
+            // icons come back at every start. Nothing is written back when the
+            // lock comes up: it closes Task Manager itself and lets the overlay
+            // cover the desktop, which is undone by simply unlocking.
+            Native.ReleaseLockDown();
         }
 
         public static void Start()
@@ -226,25 +262,33 @@ namespace JuanFiCafe
             if (!ServerMode)
             {
                 meter = LocalMeter.Load();
-                if (meter.RemainingSeconds > 0)
-                {
-                    phase = Phase.Free;
-                    ShowTimer();
-                }
-                else
-                {
-                    phase = Phase.Locked;
-                    lockedSince = Environment.TickCount;
-                    ShowBlock();
-                }
+                phase = meter.RemainingSeconds > 0 ? Phase.Free : Phase.Locked;
+                if (phase == Phase.Locked) lockedSince = Environment.TickCount;
+                bootSurface = true;
                 Log.Write("standalone start: " + meter.Describe());
-                Refresh();
                 Persist();
                 return;
             }
 
             string saved = Config.Get("LastPhase", "");
-            if (saved != "locked" && saved != "free") return;
+            bool nothingCached = saved != "locked" && saved != "free";
+
+            // A fresh install has nothing to restore, and the setup passes --lock:
+            // either way the overlay comes up at once instead of a desktop nobody
+            // has paid for. LockOnStart=0 in config.ini is the way out of this.
+            if ((nothingCached || LockOnBoot) && Config.GetFlag("LockOnStart", true))
+            {
+                phase = Phase.Locked;
+                baselineSeconds = 0;
+                baselineTick = Environment.TickCount;
+                lockedSince = Environment.TickCount;
+                Log.Write("starting locked: " + (nothingCached ? "nothing cached yet" : "--lock from the setup"));
+                bootSurface = true;
+                Persist();
+                return;
+            }
+
+            if (nothingCached) return;
 
             int seconds = Config.GetInt("LastSeconds", 0);
             long stamp;
@@ -258,9 +302,8 @@ namespace JuanFiCafe
             baselineTick = Environment.TickCount;
             phase = Phase.Locked; // even a cached "free" only means "locked soon"
             lockedSince = Environment.TickCount;
-            ShowBlock();
+            bootSurface = true;
             Log.Write("restored cached state: " + left + "s left");
-            Refresh();
         }
 
         static void Persist()
@@ -282,6 +325,72 @@ namespace JuanFiCafe
         public static void Wake()
         {
             wake.Set();
+        }
+
+        /// The customer's way out of "your time is held": start the clock on minutes
+        /// that are already paid for. Standalone spends its own meter; a panel PC
+        /// asks the panel, because the bank lives there. It never buys anything, so
+        /// it is safe to put on the lock screen.
+        public static void UseTime()
+        {
+            if (loginOpen) return;
+            lastError = "";
+            if (!ServerMode)
+            {
+                if (meter.RemainingSeconds <= 0) return;
+                meter.Start();
+                phase = Phase.Free;
+                lockedSince = 0;
+                powerAsked = false;
+                Native.CancelShutdown();
+                HideBlock();
+                ShowTimer();
+                Persist();
+                Refresh();
+                return;
+            }
+            string token = Config.Token;
+            if (token.Length == 0) return;
+            Reply reply = PanelClient.UseTime(token);
+            if (!reply.Ok)
+            {
+                lastError = reply.ErrorText;
+                Log.Write("use-time refused: " + reply.ErrorText);
+                Refresh();
+                return;
+            }
+            Log.Write("started the time this PC was holding");
+            ApplyState(reply.Json);
+        }
+
+        /// Runs from the Settings window's "Claim now" button, on the UI thread,
+        /// so the owner can watch registration happen instead of taking it on
+        /// faith: it asks the panel the same question the poll asks, and says in
+        /// words what came back. Nothing here is a new protocol - it is the hello
+        /// the agent already sends every few seconds, with the answer reported.
+        public static string ClaimToken()
+        {
+            if (!Config.ServerMode) return "This PC is standalone, so there is no panel to register with.";
+            if (Config.ServerUrl.Length == 0)
+            {
+                string found = PanelClient.Discover();
+                if (found.Length == 0) return "No panel answered on this network. Put the panel address in above and press Save.";
+                Config.Set("Server", found);
+                Config.Save();
+            }
+            Reply reply = PanelClient.Hello();
+            if (!reply.Ok) return "The panel did not answer: " + reply.ErrorText;
+            string issued = MiniJson.Str(reply.Json, "token", "");
+            if (issued.Length == 0)
+            {
+                return "The panel does not know this PC yet. Add it on the Pisonet page as " +
+                       Config.Hostname + " (mac " + Config.MacAddress + "), then press Claim now again.";
+            }
+            Config.Token = issued;
+            Config.Save();
+            Log.Write("claimed machine from the settings window: " + issued);
+            Wake();
+            return "Registered. The panel now sells time to this PC.";
         }
 
         static void Loop()
@@ -406,6 +515,13 @@ namespace JuanFiCafe
             catch { }
         }
 
+        /// The same door for the password check and anything else off the UI thread.
+        public static void Post(Action action)
+        {
+            if (action == null) return;
+            Marshal(delegate { action(); });
+        }
+
         // ---------------------------------------------------------- the coin
 
         static void HandleCoin(int count)
@@ -419,6 +535,10 @@ namespace JuanFiCafe
                 int added = meter.AddPesos(pesos, CurrentRates);
                 Sales.Append(machineName, "standalone", "coin", pesos, added, "coin pulse");
                 Log.Write("coin " + Rate.Money(pesos) + " bought " + added.ToString(CultureInfo.InvariantCulture) + " min");
+                // A coin dropped while the shop owner is in the password box is
+                // banked, but the screen is not swapped mid-keystroke; closing the
+                // box re-runs Refresh and the timer appears then.
+                if (loginOpen) { Persist(); Refresh(); return; }
                 if (phase == Phase.Locked && meter.RemainingSeconds > 0)
                 {
                     phase = Phase.Free;
@@ -475,6 +595,23 @@ namespace JuanFiCafe
             serverOk = true;
             if (phase == Phase.Admin) return; // an admin finishing setup keeps the desktop
             lastError = "";
+
+            // Being new to the shop is not a reason to hand the desktop over: the
+            // overlay says so, and the hotkey is the way to the panel page.
+            if (Config.GetFlag("LockOnStart", true))
+            {
+                notEnrolled = true;
+                phase = Phase.Locked;
+                if (lockedSince == 0) lockedSince = Environment.TickCount;
+                HideTimer();
+                ShowNotice(false);
+                ShowBlock();
+                Persist();
+                Refresh();
+                return;
+            }
+
+            notEnrolled = false;
             phase = Phase.Unregistered;
             HideBlock();
             HideTimer();
@@ -489,6 +626,7 @@ namespace JuanFiCafe
             if (string.IsNullOrEmpty(machineName)) machineName = Config.Hostname;
             currency = MiniJson.Str(state, "currency", currency);
             paused = MiniJson.Bool(state, "paused", false);
+            notEnrolled = false;
 
             string pushed = MiniJson.Str(state, "rateText", "");
             if (pushed.Length > 0) panelRates = pushed;
@@ -505,6 +643,7 @@ namespace JuanFiCafe
             {
                 if (phase != Phase.Admin) Log.Write("admin mode entered from the panel");
                 phase = Phase.Admin;
+                if (loginOpen) CloseLogin();
                 HideBlock();
                 HideTimer();
                 ShowNotice(false);
@@ -525,6 +664,16 @@ namespace JuanFiCafe
             }
             else
             {
+                // A coin or the counter handed this PC over while the shop owner is
+                // mid-password: keep the money, but do not swap the screen under the
+                // box. The next tick after the box closes shows the timer.
+                if (loginOpen)
+                {
+                    phase = Phase.Locked;
+                    Persist();
+                    Refresh();
+                    return;
+                }
                 if (phase == Phase.Locked) Log.Write("unlocked by the counter, " + seconds.ToString(CultureInfo.InvariantCulture) + "s left");
                 phase = Phase.Free;
                 lockedSince = 0;
@@ -538,24 +687,9 @@ namespace JuanFiCafe
             Refresh();
         }
 
-        /// A good password. The panel already handed the desktop over (server mode
-        /// verifies through /agent/unlock), so this only mirrors that here.
-        public static void PanelUnlocked(Dictionary<string, object> state)
-        {
-            EnterAdmin(state);
-        }
-
-        /// A good local password: the machine is not handed over yet, the shop owner
-        /// still has to choose.
-        public static void PasswordAccepted(string password)
-        {
-            pendingPassword = password;
-            promptOpen = false;
-            ShowChoice();
-        }
-
         public static void EnterAdmin(Dictionary<string, object> state)
         {
+            adminSurface = false;
             if (state != null)
             {
                 machineName = MiniJson.Str(state, "name", machineName);
@@ -577,16 +711,129 @@ namespace JuanFiCafe
             Refresh();
         }
 
-        public static void ChoiceUnlock()
+        /// The hotkey and the three buttons on the lock all come through here. The
+        /// action says what a good password will do: hand the desktop over, or just
+        /// open Settings and leave the customer's lock up.
+        public static void LoginAction(string action)
         {
+            if (SettingsOpen)
+            {
+                // The admin key pressed while the owner is already in Settings: raise
+                // that window instead of putting the lock screen back over it.
+                Native.BringToFront(settingsForm);
+                return;
+            }
+            if (loginOpen)
+            {
+                if (blockForm != null && !blockForm.IsDisposed) Native.BringToFront(blockForm);
+                return;
+            }
+            if (phase == Phase.Admin || phase == Phase.Unregistered)
+            {
+                ShowSettings();
+                return;
+            }
+            if (action == "settings" && !AdminGate.SettingsNeedsPassword)
+            {
+                // No password on this PC yet: Settings has to open or the technician
+                // could never point the machine at the panel. It hands nothing over.
+                ShowSettings();
+                return;
+            }
+            if (blockForm == null || blockForm.IsDisposed)
+            {
+                // No lock screen up yet (a panel PC still waiting for its first
+                // answer): Settings is the only door that can do anything useful.
+                ShowSettings();
+                return;
+            }
+
+            if (phase == Phase.Free)
+            {
+                // A paid customer's desktop is not going anywhere, but the owner
+                // still needs a way in: the lock screen doubles as the box, and the
+                // clock keeps running until a good password freezes it.
+                adminSurface = true;
+                ShowBlock();
+                Refresh();
+            }
+
+            pendingAction = action;
+            loginOpen = true;
+            Native.PasswordMode = true; // the hook lets typing through, and nothing else
+            blockForm.ShowLogin(action, AdminGate.CanCheck ? "" : "No admin password is set on this PC.\r\nUse Settings to set one.");
+            Native.BringToFront(blockForm);
+        }
+
+        public static void SubmitAdminPassword(string password)
+        {
+            if (!loginOpen) return;
+            pendingPassword = password == null ? "" : password;
+            AdminGate.Verify(pendingPassword, OnPasswordOk, OnPasswordBad);
+        }
+
+        static void OnPasswordOk(Dictionary<string, object> state)
+        {
+            if (!loginOpen) return;
+            string action = pendingAction;
             string password = pendingPassword;
+            CloseLogin();
+
+            if (action == "settings") { ShowSettings(); return; }
+            if (action == "reboot") { Native.Reboot("shop owner asked from the lock screen"); return; }
+            if (action == "shutdown") { Native.Shutdown("shop owner asked from the lock screen"); return; }
+            HandOver(state, password);
+        }
+
+        static void OnPasswordBad(string why)
+        {
+            if (!loginOpen) return;
+            if (blockForm != null && !blockForm.IsDisposed)
+            {
+                blockForm.LoginFailed(string.IsNullOrEmpty(why) ? "Wrong password." : why);
+            }
+        }
+
+        public static void LoginCancelled()
+        {
+            if (!loginOpen) return;
+            CloseLogin();
+            if (phase == Phase.Locked) { ShowBlock(); Refresh(); }
+        }
+
+        static void CloseLogin()
+        {
+            loginOpen = false;
             pendingPassword = "";
+            pendingAction = "unlock";
+            Native.PasswordMode = false;
+            if (blockForm != null && !blockForm.IsDisposed) blockForm.HideLogin();
+            if (adminSurface)
+            {
+                // The lock screen was only up as a password box over a paid PC.
+                adminSurface = false;
+                HideBlock();
+                if (phase == Phase.Free) ShowTimer();
+                Refresh();
+            }
+            // A coin that landed while the box was up may already have paid for this
+            // PC: ask the panel now instead of waiting out the heartbeat interval.
+            Wake();
+        }
+
+        /// A good password with the desktop in mind: the customer's clock freezes and
+        /// the lock gets out of the way. A panel machine is told first, so a dropped
+        /// connection cannot turn the local password into free time on the books.
+        static void HandOver(Dictionary<string, object> state, string password)
+        {
+            if (state != null) { EnterAdmin(state); return; } // the panel already parked it
             if (!ServerMode || Config.Token.Length == 0)
             {
                 Sales.Append(machineName, "standalone", "admin", 0, 0, "desktop handed over");
                 EnterAdmin(null);
                 return;
             }
+
             string token = Config.Token;
             Thread worker = new Thread(delegate()
             {
@@ -608,21 +855,10 @@ namespace JuanFiCafe
             worker.Start();
         }
 
-        public static void ChoiceSettings()
-        {
-            pendingPassword = "";
-            ShowSettings();
-        }
-
-        public static void ChoiceClosed()
-        {
-            choiceOpen = false;
-            if (phase == Phase.Locked) { Native.PasswordMode = false; ShowBlock(); Refresh(); }
-        }
-
         public static void EndAdmin(bool callPanel)
         {
             Native.CancelShutdown();
+            adminSurface = false;
             if (!ServerMode)
             {
                 meter.Pause();
@@ -672,50 +908,10 @@ namespace JuanFiCafe
             worker.Start();
         }
 
+        /// The admin hotkey, from the low-level keyboard hook.
         public static void AdminRequested()
         {
-            if (promptOpen || choiceOpen) return;
-            if (phase == Phase.Admin || phase == Phase.Unregistered)
-            {
-                ShowSettings();
-                return;
-            }
-
-            bool canAskLocal = AdminAuth.HasLocal;
-            bool canAskPanel = ServerMode && Config.Token.Length > 0;
-            if (canAskLocal || canAskPanel)
-            {
-                promptOpen = true;
-                AdminPromptForm prompt = new AdminPromptForm();
-                prompt.Show();
-                Native.BringToFront(prompt);
-                return;
-            }
-
-            // Neither a local hash nor a panel: nothing can be checked, so say that
-            // instead of showing a password box that cannot possibly work.
-            choiceOpen = true;
-            AdminChoiceForm choice = new AdminChoiceForm(
-                "No admin password is set on this PC yet.\r\nOpen Settings to set one.");
-            choice.Show();
-            Native.BringToFront(choice);
-        }
-
-        public static void PromptClosed()
-        {
-            promptOpen = false;
-            if (phase == Phase.Locked && !choiceOpen) { Native.PasswordMode = false; ShowBlock(); Refresh(); }
-        }
-
-        static void ShowChoice()
-        {
-            choiceOpen = true;
-            AdminChoiceForm choice = new AdminChoiceForm(
-                ServerMode
-                    ? "Hand the desktop over, or open the settings and leave the customer's lock up."
-                    : "Hand the desktop over, or open the settings and leave the customer's lock up.");
-            choice.Show();
-            Native.BringToFront(choice);
+            LoginAction("unlock");
         }
 
         public static void ReconnectNow()
@@ -723,6 +919,37 @@ namespace JuanFiCafe
             lastError = "";
             Wake();
             Refresh();
+        }
+
+        /// The owner wants this PC back as a plain desktop. Nothing of ours may
+        /// hold it afterwards: not the overlay, not the strip, not the low-level
+        /// hooks, not a Task Manager window we were closing, not a policy an older
+        /// build left behind. The timer process ends here, because a meter running
+        /// with nobody buying time is the lock-out this escape exists to prevent.
+        /// Start-up is deliberately left alone: the shop may want the meter back at
+        /// the next logon, and taking the Run entry away could not be undone
+        /// without an administrator.
+        public static void LeaveForDesktop()
+        {
+            Log.Write("owner freed this PC: stopping the timer");
+            adminSurface = true;   // the pump must not put the overlay back
+            loginOpen = false;
+            phase = Phase.Free;
+            Native.Swallow = false;
+            Native.PasswordMode = false;
+            Native.CancelShutdown();
+            try { HideBlock(); }
+            catch (Exception err) { Log.Write("could not lower the lock screen: " + err.Message); }
+            try { HideTimer(); }
+            catch (Exception err) { Log.Write("could not lower the timer strip: " + err.Message); }
+            ShowNotice(false);
+            Native.RemoveHooks();
+            Native.ReleaseLockDown();
+            Config.Set("LastPhase", "free");
+            Config.Set("LastSeconds", "0");
+            Config.Save();
+            CloseSettings();
+            Application.Exit();
         }
 
         public static void ApplyConfigChanges()
@@ -735,7 +962,11 @@ namespace JuanFiCafe
             if (timerForm != null && !timerForm.IsDisposed) timerForm.Place();
             CoinSerial.Stop();
             CoinSerial.Start();
-            if (phase != Phase.Locked) Native.SetTaskManagerBlocked(false);
+            // Unticking the box takes effect on the next tick: the lock screen reads
+            // Guard before closing Task Manager, and nothing was ever written to the
+            // registry, so there is no value to hunt down. The clean-up below only
+            // gives back what an older build left switched off.
+            Native.ReleaseLockDown();
             lastViewKey = "";
             lastTimerKey = "";
             Wake();
@@ -771,6 +1002,7 @@ namespace JuanFiCafe
         {
             lastViewKey = "";
             lastTimerKey = "";
+            lastWindowFailure = "";
         }
 
         static string lastFailure = "";
@@ -787,6 +1019,16 @@ namespace JuanFiCafe
 
         static void Pump()
         {
+            if (bootSurface)
+            {
+                // The message loop is running now, so a window can exist: this is
+                // the only place the first overlay, or timer strip, comes up.
+                bootSurface = false;
+                if (phase == Phase.Locked) ShowBlock();
+                else if (phase == Phase.Free) ShowTimer();
+                Refresh();
+            }
+
             if (!ServerMode)
             {
                 if (phase == Phase.Free && meter.RemainingSeconds <= 0)
@@ -837,8 +1079,16 @@ namespace JuanFiCafe
                 }
             }
 
+            EnsureLockScreen();
+            if (phase == Phase.Locked && Config.GetFlag("Guard", true))
+            {
+                // Ctrl+Alt+Del offers Task Manager even while the keyboard hook is
+                // swallowing everything else, so it is watched for instead: a window
+                // that appears is shut again on the next tick.
+                Native.CloseTaskManager();
+            }
             Refresh();
-            if (phase == Phase.Locked && blockForm != null && !blockForm.IsDisposed && !promptOpen && !choiceOpen && !SettingsOpen)
+            if (phase == Phase.Locked && blockForm != null && !blockForm.IsDisposed && !loginOpen && !SettingsOpen)
             {
                 Native.BringToFront(blockForm);
             }
@@ -855,27 +1105,73 @@ namespace JuanFiCafe
         static void ShowBlock()
         {
             ShowNotice(false);
+            // Every heartbeat that still says "locked" comes through here, so this
+            // one check is what keeps the owner's Settings window usable: without it
+            // the overlay was raised again over the window they were typing into
+            // every few seconds. It comes back the moment Settings closes, because
+            // that handler clears settingsForm before asking for the lock.
+            if (SettingsOpen) return;
             if (blockForm == null || blockForm.IsDisposed)
             {
-                blockForm = new BlockForm();
-                blockForm.Show();
+                BlockForm built = null;
+                try
+                {
+                    built = new BlockForm();
+                    built.Show();
+                }
+                catch (Exception err)
+                {
+                    // A window that cannot be created must never end the meter:
+                    // the next tick tries again and the log says why it could not.
+                    if (built != null) { try { built.Dispose(); } catch { } }
+                    WindowFailed(err);
+                    return;
+                }
+                blockForm = built;
             }
-            else if (!blockForm.Visible) blockForm.Show();
+            else if (!blockForm.Visible)
+            {
+                try { blockForm.Show(); }
+                catch (Exception err) { WindowFailed(err); return; }
+            }
             Native.Swallow = true;
             if (Config.GetFlag("Guard", true))
             {
-                Native.SetTaskManagerBlocked(true);
-                Native.HideShellNoise(true);
+                // Task Manager reached through Ctrl+Alt+Del, which no user-mode
+                // program can intercept. Closing it here needs no rights and leaves
+                // nothing behind, unlike the policy that used to be written.
+                Native.CloseTaskManager();
             }
             Native.InstallHooks();
             Native.BringToFront(blockForm);
         }
 
+        /// The locked PC must have its overlay on screen. Running every tick means
+        /// a window that could not be built is retried, instead of leaving the
+        /// customer a bare desktop that only the meter believes is blocked.
+        static void EnsureLockScreen()
+        {
+            if (phase != Phase.Locked || loginOpen || SettingsOpen) return;
+            if (blockForm != null && !blockForm.IsDisposed && blockForm.Visible) return;
+            ShowBlock();
+        }
+
+        static string lastWindowFailure = "";
+
+        /// One line per distinct reason, however many ticks retry it.
+        static void WindowFailed(Exception err)
+        {
+            string text = err == null ? "" : err.GetType().Name + ": " + err.Message;
+            if (text.Length == 0 || text == lastWindowFailure) return;
+            lastWindowFailure = text;
+            Log.Write("lock screen could not be shown, retrying: " +
+                      (err == null ? "(no detail)" : err.ToString()));
+        }
+
         static void HideBlock()
         {
             Native.Swallow = false;
-            Native.SetTaskManagerBlocked(false);
-            Native.HideShellNoise(false);
+            Native.ReleaseLockDown();
             Native.InstallHooks(); // still listening for the admin key, just not blocking
             if (blockForm != null && !blockForm.IsDisposed && blockForm.Visible) blockForm.Hide();
         }
@@ -931,12 +1227,19 @@ namespace JuanFiCafe
                     settingsForm.FormClosed += delegate
                     {
                         settingsForm = null;
+                        loginOpen = false;
                         Native.PasswordMode = false;
                         if (phase == Phase.Locked) { ShowBlock(); Refresh(); }
                     };
                 }
                 if (!settingsForm.Visible) settingsForm.Show();
                 if (locked) Native.Swallow = false;
+                // Only one window can own the top, and the overlay is topmost and full
+                // screen: it kept winning, so the owner saw Settings appear and then be
+                // covered floor to ceiling. Both of our surfaces stand down while the
+                // owner is in here; the pump puts the lock back when the window closes.
+                HideBlock();
+                HideTimer();
                 Native.BringToFront(settingsForm);
             }
             catch (Exception err)
@@ -956,15 +1259,21 @@ namespace JuanFiCafe
 
         static void Refresh()
         {
-            if (phase == Phase.Free)
+            // adminSurface: the lock screen is up over a PC that has already been
+            // paid for, only because the owner pressed the key to type a password.
+            // The clock keeps running behind it, so this is not a Free desktop.
+            if (phase == Phase.Free && !adminSurface)
             {
                 HideBlock();
-                ShowTimer();
+                // The strip is topmost as well, so left alone it would be raised over
+                // Settings on every tick. It comes back when the owner closes it.
+                if (SettingsOpen) HideTimer();
+                else ShowTimer();
                 lastViewKey = "";
                 return;
             }
             HideTimer();
-            if (phase != Phase.Locked)
+            if (phase != Phase.Locked && !adminSurface)
             {
                 lastViewKey = "";
                 return;
@@ -973,24 +1282,50 @@ namespace JuanFiCafe
 
             LockView view = new LockView();
             int left = remainingForDisplay();
-            view.ShopName = Config.ShopName;
-            view.InsertMessage = Config.Get("InsertMessage", "INSERT COIN");
-            view.Machine = string.IsNullOrEmpty(machineName) ? Config.Hostname : machineName;
-            view.Clock = left > 0 ? Native.FormatClock(left) : "";
-            view.Tone = left > 0 ? Color.FromArgb(120, 190, 255) : Color.FromArgb(255, 176, 32);
-            // No blinking while time is banked: the customer already paid.
-            view.Blink = left <= 0;
+            bool hasTime = left > 0;
+            string machine = string.IsNullOrEmpty(machineName) ? Config.Hostname : machineName;
 
-            if (left > 0)
+            view.ShopName = string.IsNullOrEmpty(Config.ShopName) ? Config.ProductName : Config.ShopName;
+            view.Tagline = machine + "   -   version " + Config.Version;
+            view.InsertMessage = Config.Get("InsertMessage", "INSERT COIN");
+            view.Clock = Native.FormatClock(left);
+            view.Tone = hasTime ? Color.FromArgb(120, 190, 255) : Color.FromArgb(255, 176, 32);
+            // No blinking while time is banked: the customer already paid. A PC the
+            // shop has not added is not a paying seat, so it asks for nothing. And
+            // an admin surface over a paid PC must not ask for a coin either.
+            view.Blink = !hasTime && !notEnrolled && !adminSurface;
+            view.ShowInsert = !hasTime && !notEnrolled && !adminSurface;
+            // Time in the bank with the meter stopped is exactly what this button is
+            // for. Without it the screen told the customer to ask the counter to
+            // press Start, and Start only sold more minutes.
+            view.ShowUseTime = hasTime && !notEnrolled && !adminSurface;
+
+            int autoOff = Config.GetInt("AutoOff", 0);
+            if (adminSurface)
             {
-                view.Message = "Your time is held. Ask the counter to press Start.";
+                // The customer's time is still burning; say so instead of asking
+                // for a coin the shop is not collecting right now.
+                view.ClockCaption = hasTime ? "still running while you log in" : "no time left";
+                view.Message = "The shop owner is logging in.\r\n" +
+                               "Customer time keeps running until the password is accepted.";
+            }
+            else if (notEnrolled)
+            {
+                view.ClockCaption = "not on the shop list yet";
+                view.Message = "This PC has not been added to the shop yet.\r\n" +
+                               Native.Hotkey.Text + " opens the shop owner's box; a customer cannot start here.";
+            }
+            else if (hasTime)
+            {
+                view.ClockCaption = "time left, held for you";
+                view.Message = "Your time is already paid for. Press USE MY TIME to start it.";
             }
             else
             {
+                view.ClockCaption = autoOff > 0 ? "left to shutdown" : "no time bought";
                 view.Message = ServerMode
-                    ? "Drop a coin in the slot, or ask the counter to add time."
-                    : "Drop a coin in the slot to start playing.";
-                int autoOff = Config.GetInt("AutoOff", 0);
+                    ? "System is ready! Please insert coin, or ask the counter to add time."
+                    : "System is ready! Please insert coin to start...";
                 if (autoOff > 0)
                 {
                     int waited = unchecked(Environment.TickCount - lockedSince) / 1000;
@@ -1003,7 +1338,8 @@ namespace JuanFiCafe
             List<string> lines = RateBook.Lines(CurrentRates);
             view.Rates = string.Join("\r\n", lines.ToArray());
             view.ShowPriceList = lines.Count > 0;
-            view.ShowRetry = ServerMode && !serverOk;
+            int perPeso = (int)Math.Round(RateBook.MinutesPerPeso(CurrentRates));
+            view.RateHeadline = "1 Peso(s) = " + perPeso.ToString("000", CultureInfo.InvariantCulture) + " Minute(s)";
             view.StatusLine = ServerMode
                 ? (serverOk ? "connected to " + Config.ServerUrl : "cannot reach the panel" +
                     (string.IsNullOrEmpty(lastError) ? "" : " (" + lastError + ")"))

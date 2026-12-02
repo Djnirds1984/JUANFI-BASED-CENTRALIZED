@@ -5677,7 +5677,9 @@ const App = {
       // Live rows: uptime, countdowns, rates and counters tick every second.
       let polling = false;
       this._radiusActiveInterval = setInterval(async () => {
-        if (polling || !isCurrent() || this._radiusMutationBusy) return;
+        // A background tab kept polling, so every open console on the shop PC
+        // kept the server busy for a table nobody was looking at.
+        if (polling || document.hidden || !isCurrent() || this._radiusMutationBusy) return;
         polling = true;
         const mutationVersion = this._radiusMutationVersion;
         try {
@@ -5697,6 +5699,7 @@ const App = {
 
       // Daily aggregates move slowly - a relaxed poll keeps them fresh.
       this._radiusStatsInterval = setInterval(async () => {
+        if (document.hidden) return;
         try {
           const freshStats = await api.getRadiusSessionStats(routerId);
           if (isCurrent()) this.updateRadiusKpiValues(this._radiusDevices, freshStats);
@@ -5741,7 +5744,7 @@ const App = {
 
       let polling = false;
       this._radiusActiveInterval = setInterval(async () => {
-        if (polling || !isCurrent() || this._radiusMutationBusy) return;
+        if (polling || document.hidden || !isCurrent() || this._radiusMutationBusy) return;
         polling = true;
         const mutationVersion = this._radiusMutationVersion;
         try {
@@ -6430,50 +6433,63 @@ const App = {
       return;
     }
 
+    // Hundreds of rows are padding devices that never change, so writing every
+    // cell on every 2s poll meant thousands of DOM writes (and an innerHTML
+    // parse per row) landing on top of whatever the operator was scrolling.
+    // Only touch the cells whose rendered value actually differs.
+    const cache = this._radiusRowCache || (this._radiusRowCache = new WeakMap());
+
     rows.forEach((row, index) => {
       const device = visible[index];
       if (!device) return;
 
-      const uptime = row.querySelector('[data-field="uptime"]');
-      if (uptime) uptime.textContent = device.uptime || '-';
+      const prev = cache.get(row) || {};
+      const next = {};
+      const setText = (selector, value, field, title) => {
+        next[field] = value;
+        if (prev[field] === value) return;
+        const el = row.querySelector(selector);
+        if (!el) return;
+        el.textContent = value;
+        if (title !== undefined) el.title = title;
+      };
+      const setWidth = (selector, pct, field) => {
+        next[field] = pct;
+        if (prev[field] === pct) return;
+        const el = row.querySelector(selector);
+        if (el) el.style.width = `${pct}%`;
+      };
 
-      const lastSeen = row.querySelector('[data-field="last-seen"]');
-      if (lastSeen) {
-        lastSeen.textContent = this.formatTimeAgo(device['last-seen']);
-        if (device['last-seen']) lastSeen.title = device['last-seen'];
+      setText('[data-field="uptime"]', device.uptime || '-', 'uptime');
+      setText('[data-field="last-seen"]', this.formatTimeAgo(device['last-seen']), 'lastSeen', device['last-seen'] || '');
+
+      const timeHtml = this.radiusDeviceTimeCell(device);
+      next.time = timeHtml;
+      if (prev.time !== timeHtml) {
+        const timeCell = row.querySelector('[data-field="device-time"]');
+        if (timeCell) timeCell.innerHTML = timeHtml;
       }
-      const timeCell = row.querySelector('[data-field="device-time"]');
-      if (timeCell) timeCell.innerHTML = this.radiusDeviceTimeCell(device);
 
       // Ended sessions keep their stored values - only live ones animate.
-      if (device.state !== 'online') return;
+      if (device.state === 'online') {
+        const rxRate = device['rx-rate'] || '0 bps';
+        const txRate = device['tx-rate'] || '0 bps';
+        setText('[data-rate="rx"]', rxRate, 'rxRate');
+        setWidth('[data-rate-bar="rx"]', this.calculateRateBarWidth(rxRate), 'rxBar');
+        setText('[data-rate="tx"]', txRate, 'txRate');
+        setWidth('[data-rate-bar="tx"]', this.calculateRateBarWidth(txRate), 'txBar');
 
-      const rxRate = device['rx-rate'] || '0 bps';
-      const txRate = device['tx-rate'] || '0 bps';
+        const bytesIn = parseInt(device['bytes-in'] || '0', 10) || 0;
+        const bytesOut = parseInt(device['bytes-out'] || '0', 10) || 0;
+        const dataTotal = bytesIn + bytesOut;
 
-      const rxValue = row.querySelector('[data-rate="rx"]');
-      if (rxValue) rxValue.textContent = rxRate;
-      const rxFill = row.querySelector('[data-rate-bar="rx"]');
-      if (rxFill) rxFill.style.width = `${this.calculateRateBarWidth(rxRate)}%`;
+        setText('[data-field="bytes-in"]', this.formatBytes(bytesIn), 'bytesIn');
+        setText('[data-field="bytes-out"]', this.formatBytes(bytesOut), 'bytesOut');
+        setWidth('.data-bar-in', dataTotal ? ((bytesIn / dataTotal) * 100).toFixed(1) : 0, 'inBar');
+        setWidth('.data-bar-out', dataTotal ? ((bytesOut / dataTotal) * 100).toFixed(1) : 0, 'outBar');
+      }
 
-      const txValue = row.querySelector('[data-rate="tx"]');
-      if (txValue) txValue.textContent = txRate;
-      const txFill = row.querySelector('[data-rate-bar="tx"]');
-      if (txFill) txFill.style.width = `${this.calculateRateBarWidth(txRate)}%`;
-
-      const bytesIn = parseInt(device['bytes-in'] || '0', 10) || 0;
-      const bytesOut = parseInt(device['bytes-out'] || '0', 10) || 0;
-      const dataTotal = bytesIn + bytesOut;
-
-      const bytesInEl = row.querySelector('[data-field="bytes-in"]');
-      if (bytesInEl) bytesInEl.textContent = this.formatBytes(bytesIn);
-      const bytesOutEl = row.querySelector('[data-field="bytes-out"]');
-      if (bytesOutEl) bytesOutEl.textContent = this.formatBytes(bytesOut);
-
-      const dataIn = row.querySelector('.data-bar-in');
-      if (dataIn) dataIn.style.width = `${dataTotal ? ((bytesIn / dataTotal) * 100).toFixed(1) : 0}%`;
-      const dataOut = row.querySelector('.data-bar-out');
-      if (dataOut) dataOut.style.width = `${dataTotal ? ((bytesOut / dataTotal) * 100).toFixed(1) : 0}%`;
+      cache.set(row, next);
     });
   },
 
@@ -10364,7 +10380,16 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
   },
 
   renderAgentCell(m) {
-    if (!m.online) return '<span class="badge badge-offline">offline</span>';
+    if (!m.online) {
+      // "offline" hides the difference a shop needs to know: a desktop that has
+      // never collected its token (nobody types one any more, the agent claims its
+      // own) and one that collected it and is simply switched off. Only the first
+      // means "go to the PC and install or start the agent".
+      if (!m.last_seen) {
+        return '<span class="badge badge-warning" title="Registered, and a token is waiting for it. It turns live the moment the agent on the PC collects it - install or start the agent there.">waiting for PC</span>';
+      }
+      return '<span class="badge badge-offline">offline</span>';
+    }
     const running = String(m.agent_version || '');
     const newest = String(this._cafeAgentVersion || '');
     // The panel hands out one build; a PC on an older one is flagged here instead
@@ -10402,13 +10427,17 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
   renderCafeActions(m) {
     const id = parseInt(m.id, 10) || 0;
     const sold = m.running && m.seconds_left > 0;
+    // Time in the bank and the meter stopped is its own state, and it needs its
+    // own button: Start sells more minutes, so a PC holding two paid hours had
+    // nothing anywhere that would simply start them.
+    const banked = !m.running && Number(m.seconds_left) > 0;
     const primary = m.mode === 'admin'
       ? `<button class="btn btn-sm btn-primary" onclick="App.cafeRelease(${id})">Back to Service</button>`
-      : `<button class="btn btn-sm ${sold ? 'btn-outline' : 'btn-primary'}" onclick="App.showCafeSellModal(${id})">${sold ? 'Add Time' : 'Start'}</button>`;
-    const lock = m.mode === 'admin' ? ''
-      : m.running
-        ? ` <button class="btn btn-sm btn-outline" onclick="App.cafeLock(${id})">Lock</button>`
-        : '';
+      : banked
+        ? `<button class="btn btn-sm btn-primary" title="Start the ${this.formatClock(m.seconds_left)} this desktop is holding" onclick="App.cafeUseTime(${id})">Use time</button>`
+        : `<button class="btn btn-sm ${sold ? 'btn-outline' : 'btn-primary'}" onclick="App.showCafeSellModal(${id})">${sold ? 'Add Time' : 'Start'}</button>`;
+    const lock = m.mode === 'admin' || !m.running ? ''
+      : ` <button class="btn btn-sm btn-outline" onclick="App.cafeLock(${id})">Lock</button>`;
     const admin = m.mode === 'admin' ? ''
       : ` <button class="btn btn-sm btn-outline" onclick="App.cafeAdmin(${id})" title="Unlock this desktop so it can be serviced">Admin</button>`;
     return `${primary}${lock}${admin} <button class="btn btn-sm btn-outline" onclick="App.showCafeMore(${id})">⋯</button>`;
@@ -10450,6 +10479,10 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
 
   cafeLock(id) {
     this.cafeAction('Lock', () => api.lockCafeMachine(this.selectedRouterId, id), 'Desktop locked, banked time kept');
+  },
+
+  cafeUseTime(id) {
+    this.cafeAction('Start held time', () => api.useCafeTime(this.selectedRouterId, id), 'The clock is running on the time this desktop was holding');
   },
 
   cafeAdmin(id) {
@@ -10677,6 +10710,26 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
         name: c.hostname && c.hostname !== '?' ? c.hostname : c.ip_address,
         mac: c.mac_address, ip: c.ip_address, hostname: c.hostname, deviceId: null, candidateId: c.id,
         agent: true, added: knownMacs.has(mac), live: false,
+      });
+    }
+
+    // The desktops already on the books are listed too, marked "already added".
+    // They used to be left out entirely, so a shop that had just registered its
+    // own laptop opened this dialog, found an empty list and concluded the install
+    // had not been seen - the one thing it wanted to confirm was the one thing
+    // hidden. Showing them, without an Add button, answers that at a glance.
+    for (const m of existing) {
+      const mac = key(m.mac_address);
+      const host = String(m.hostname || '').toLowerCase();
+      const seen = rows.some((r) =>
+        (mac && r.mac && key(r.mac) === mac) ||
+        (host && String(r.hostname || '').toLowerCase() === host) ||
+        (m.ip_address && r.ip && r.ip === m.ip_address));
+      if (seen) continue;
+      rows.push({
+        name: m.name || m.hostname || m.mac_address || 'unnamed',
+        mac: m.mac_address, ip: m.ip_address, hostname: m.hostname,
+        deviceId: null, candidateId: null, agent: !!m.online, added: true, live: !!m.online,
       });
     }
 

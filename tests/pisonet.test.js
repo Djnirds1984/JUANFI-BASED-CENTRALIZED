@@ -195,10 +195,30 @@ test('an installed agent picks its own token up once the shop adds it', async ()
   assert.equal(cafe.claimAgentMachine({ mac: 'AA:BB:CC:DD:EE:11' }), machine.token);
   assert.equal(cafe.claimAgentMachine({ mac: 'AA:BB:CC:DD:EE:99' }), null, 'an unknown PC gets nothing');
 
+  // The laptop that answered with a ZeroTier card: the router recorded its Wi-Fi
+  // address, so the name on file is what proves it is the PC the shop just added.
+  const laptop = await cafe.addCafeMachine(ROUTER, { name: 'PC-LAPTOP', macAddress: '4C:34:88:A4:31:ED', hostname: 'DESKTOP-BU8FIV2' });
+  assert.equal(
+    cafe.claimAgentMachine({ hostname: 'desktop-bu8fiv2', mac: '02:50:DE:05:65:EC' }),
+    laptop.token,
+    'a made-up adapter address must not cost the PC the time it was sold'
+  );
+  // And the beacon knows it, so a registered laptop stops reappearing in the Add
+  // dialog as if the shop had never added it.
+  const seen = cafe.noteAgentHello({ hostname: 'DESKTOP-BU8FIV2', ip: '10.0.0.2', mac: '02:50:DE:05:65:EC', version: '1.2.7' });
+  assert.equal(seen.known, true);
+  assert.equal(seen.machineId, laptop.id);
+
   // A token already in use is never handed to a second machine: once this one has
   // phoned home it is no longer claimable.
   cafe.agentHeartbeat(machine.token, { bootId: 'boot-1' });
   assert.equal(cafe.claimAgentMachine({ mac: 'AA:BB:CC:DD:EE:11' }), null);
+  assert.equal(cafe.claimAgentMachine({ hostname: 'DESKTOP-STRANGER', mac: 'AA:BB:CC:DD:EE:99' }), null, 'a PC the panel never recorded gets nothing');
+
+  // Reinstalling wipes config.ini. Once the PC has gone quiet its own token comes
+  // back instead of the machine waiting on the lock screen for ever.
+  db.prepare("UPDATE cafe_machines SET last_seen = datetime('now', '-10 minutes') WHERE id = ?").run(machine.id);
+  assert.equal(cafe.claimAgentMachine({ mac: 'AA:BB:CC:DD:EE:11' }), machine.token, 'a quiet PC reclaims its own token');
 });
 
 // -------------------------------------------------------------------- money
@@ -274,6 +294,48 @@ test('resetting wipes paid time and releasing hands a serviced PC back paused', 
   // Releasing a machine nobody unlocked is a no-op, not a surprise lock.
   const untouched = await cafe.releaseCafeMachine(ROUTER, machine.id, 'owner');
   assert.equal(untouched.mode, 'client');
+});
+
+test('a PC handed back after service keeps the time it was sold', async () => {
+  const machine = await cafe.addCafeMachine(ROUTER, { name: 'PC-SERVICED', macAddress: 'AA:BB:CC:DD:EE:71' });
+  await cafe.startCafeSession(ROUTER, machine.id, 120, 35, 'cashier');
+  cafe.pauseCafeMachine(ROUTER, machine.id, 'admin', 'owner', 'unlocked');
+
+  const back = await cafe.releaseCafeMachine(ROUTER, machine.id, 'owner');
+  assert.equal(back.mode, 'client');
+  assert.equal(back.running, 1, 'the clock the customer paid for is still theirs');
+  const state = cafe.machineState(back, cafe.getCafeSettings(ROUTER));
+  assert.equal(state.locked, false, 'two paid hours must not come back as a lock screen');
+  assert.ok(state.secondsLeft >= 119 * 60, `about two hours left, got ${state.secondsLeft}`);
+});
+
+// The dead end this comes from: the shop added two hours, the meter was stopped,
+// the lock screen showed the time and said "ask the counter to press Start", and
+// Start only sold more minutes. Time paid for and no way to spend it.
+test('time the shop already sold can be started without buying more', async () => {
+  const machine = await cafe.addCafeMachine(ROUTER, { name: 'PC-BANKED', macAddress: 'AA:BB:CC:DD:EE:72' });
+  await cafe.startCafeSession(ROUTER, machine.id, 120, 35, 'cashier');
+  cafe.pauseCafeMachine(ROUTER, machine.id, 'client', 'cashier', 'paused');
+
+  const held = cafe.getCafeMachine(ROUTER, machine.id);
+  assert.equal(held.running, 0, 'the meter is stopped');
+  const before = cafe.machineState(held, cafe.getCafeSettings(ROUTER));
+  assert.ok(before.secondsLeft >= 119 * 60, 'but the paid time is still there');
+  assert.equal(before.locked, true, 'which is why the PC sat on the lock screen');
+
+  const started = cafe.useBankedCafeTime(ROUTER, machine.id, 'agent');
+  assert.equal(started.running, 1, 'the banked time is now being spent');
+  const after = cafe.machineState(started, cafe.getCafeSettings(ROUTER));
+  assert.equal(after.locked, false, 'and the desktop is usable');
+  assert.ok(after.secondsLeft >= 119 * 60, `nothing was lost on the way, got ${after.secondsLeft}`);
+  assert.ok(events(machine.id, 'started').some((e) => e.detail === 'held time started'),
+    'the ledger says which start this was - the bank, not a sale');
+
+  // A PC may only start its own machine, and only when there is something to spend.
+  const own = cafe.useBankedCafeTimeByToken(machine.token);
+  assert.equal(own.id, machine.id, 'the token names one machine and one only');
+  cafe.resetCafeMachine(ROUTER, machine.id, 'owner');
+  assert.throws(() => cafe.useBankedCafeTimeByToken(machine.token), /No paid time/, 'an empty bank starts nothing');
 });
 
 // ---------------------------------------------------------------- the coin slot
@@ -536,6 +598,24 @@ test('the admin password is a hash and the panel never tells an agent more than 
   assert.ok(!/router\/:routerId/.test(agentBlock), 'no agent route can name a router or list machines');
 });
 
+// The lock screen's USE MY TIME button is the only thing that calls these, so the
+// whole chain is checked at once: button -> agent call -> route -> panel.
+test('the lock screen has a button that starts held time', () => {
+  const block = agentSources.find((s) => s.name === 'BlockForm.cs');
+  const program = agentSources.find((s) => s.name === 'Program.cs');
+  const client = agentSources.find((s) => s.name === 'PanelClient.cs');
+  assert.ok(block.text.includes('USE MY TIME'), 'the lock screen offers the button');
+  assert.ok(block.text.includes('Agent.UseTime()'), 'and it asks the agent');
+  assert.ok(block.text.includes('public bool ShowUseTime'), 'shown only when time is held');
+  assert.ok(program.text.includes('view.ShowUseTime = hasTime'), 'which the agent decides from the clock');
+  assert.ok(program.text.includes('public static void UseTime()'), 'the agent can start held time');
+  assert.ok(client.text.includes('/agent/use-time'), 'it has a call of its own, not a sale');
+  assert.ok(apiSource.includes("router.post('/agent/use-time'"), 'the panel mounts it');
+  assert.ok(apiSource.includes("machines/:id/use-time"), 'and the counter has the same button');
+  assert.ok(fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app.js'), 'utf8').includes('App.cafeUseTime('),
+    'the Pisonet row offers Use time when the bank has something in it');
+});
+
 // ------------------------------------------------------- panel/agent contract
 //
 // The C# agent and the TypeScript panel are written in different languages and run
@@ -587,11 +667,54 @@ test('the agent speaks the same discovery protocol as the panel', () => {
   assert.ok(agentAll.includes(`Version = "${version}"`), 'and the version the panel reports is the agent version');
 });
 
+test('the Pisonet page shows a registered PC that has not collected its token', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app.js'), 'utf8');
+  const cell = app.slice(app.indexOf('renderAgentCell(m)'), app.indexOf('cafeVersionLess(a, b)'));
+  // "offline" is not enough: the shop cannot tell a PC that never picked up its
+  // token from one that is switched off, and the token is the only thing standing
+  // between a paid machine and a lock screen.
+  assert.ok(cell.includes('waiting for PC'), 'a PC that has never phoned home is called out');
+  assert.ok(cell.indexOf('if (!m.last_seen)') < cell.indexOf('badge-offline'), 'and not reported as merely offline');
+});
+
+test('the agent can read the panel answers it lives on', () => {
+  const json = agentSources.find((s) => s.name === 'MiniJson.cs').text;
+  const read = json.slice(json.indexOf('private static string ReadStr'), json.indexOf('private static object ReadBool'));
+  // Every key and string value arrives with a quote in front of it. Without this
+  // step the first key came back empty, so a whole reply parsed to nothing: the
+  // token was handed over on every hello and thrown away, and the lock screen
+  // never learned about the time that was sold.
+  assert.match(read, /if \(i < s\.Length && s\[i\] == '"'\) i\+\+;/, 'the reader steps over the opening quote');
+  assert.ok(json.includes("if (c == '\"') return ReadStr(s, ref i);"), 'and every string goes through it');
+  // The proof that it works is behavioural, so it lives in the selftest the
+  // build runs on the real exe.
+  const selftest = agentSources.find((s) => s.name === 'SelfTest.cs').text;
+  assert.ok(selftest.includes('"panel reply parsing", PanelReply'), 'the selftest parses a real hello and a real heartbeat reply');
+  assert.ok(selftest.includes('MiniJson.Str(hello, "token", "")'), 'including the token the PC cannot work without');
+});
+
+test('the agent names the network card the panel recorded', () => {
+  const config = agentSources.find((s) => s.name === 'Config.cs').text;
+  const mac = config.slice(config.indexOf('public static string MacAddress'), config.indexOf('static bool IsMadeUpAddress'));
+  // A laptop also has ZeroTier, Radmin, a Hyper-V switch and Bluetooth up. The
+  // first one used to be reported, so the panel never recognised the PC it had
+  // just added and the lock screen never learned about the time that was sold.
+  assert.ok(mac.includes('RouteAddress()'), 'the MAC follows the address the heartbeat leaves from');
+  assert.ok(mac.includes('HoldsAddress(ni, routed)'), 'and is read from the card that holds it');
+  assert.ok(mac.includes('IsMadeUpAddress(hex)'), 'a locally administered address is never preferred');
+  assert.ok(mac.indexOf('onRoute.Length > 0') < mac.indexOf('live.Length > 0'), 'routed card first, then a live one');
+  assert.ok(config.includes('probe.Connect(new IPEndPoint(target, 53))'), 'the route is asked without sending a packet');
+  const ip = config.slice(config.indexOf('public static string LocalIp'), config.indexOf('static string routeIp'));
+  assert.ok(ip.includes('lanIp = RouteAddress();'), 'the address in the Add dialog comes from the same route');
+});
+
 test('the admin handover is the part the shop asked for and cannot be faked locally', () => {
   // Ctrl+Alt+F12 is the only way in from the keyboard, and it asks the panel.
   assert.match(agentAll, /VK_F12 = 0x7B/);
   assert.match(agentAll, /Held\(VK_CONTROL\) && Held\(VK_MENU\)/);
   assert.ok(agentAll.includes('PanelClient.Unlock(token, password)'), 'the password goes to the panel');
+  assert.ok(agentAll.includes('ShowLogin('), 'the box is drawn on the lock screen, not popped over it');
+  assert.ok(!agentAll.includes('AdminPromptForm'), 'and there is no separate dialog left to hide behind the lock');
   assert.ok(!/Set\("(Password|AdminPassword)"/.test(agentAll), 'and is never written into config.ini');
   // The lock screen keeps working with the panel gone: it is given an instant, and
   // the agent caches its own state so a reboot cannot buy free time.
@@ -605,6 +728,202 @@ test('the agent starts itself on boot so rebooting is not an escape', () => {
   assert.ok(agentAll.includes('Config.GetFlag("AutoStart", true) && !Config.AutostartInstalled()'), 'and re-armed on every startup');
   // The panel notices the restart through boot_id, which is the other half of the deal.
   assert.ok(agentAll.includes('BootId = Guid.NewGuid'), 'a boot id is generated per process');
+});
+
+test('the setup leaves the desktop locked, not handed over', () => {
+  const installerDir = path.join(agentDir, 'installer');
+  const installerAll = fs.readdirSync(installerDir)
+    .filter((f) => f.endsWith('.cs'))
+    .map((f) => fs.readFileSync(path.join(installerDir, f), 'utf8'))
+    .join('\n');
+  assert.ok(installerAll.includes('Fill(map, "LockOnStart", "1")'), 'a fresh install asks for a locked desktop');
+  assert.ok(installerAll.includes('Processes.Launch(exe, "--lock")'), 'and starts the agent locked');
+  assert.ok(agentAll.includes('Array.IndexOf(args, "--lock")'), 'the agent understands that flag');
+  assert.ok(agentAll.includes('LockOnStart'), 'and a reboot does not undo it');
+});
+
+test('the first window comes from the message loop, never the constructor', () => {
+  // A Form.Show() from Controller's constructor failed with "Error creating window
+  // handle" and took the whole agent with it: the set-up said Installed and no
+  // meter was running at all. Restore() now only decides the phase.
+  const from = agentAll.indexOf('public static void Restore()');
+  assert.ok(from > 0, 'Restore is still where the boot state is settled');
+  const restoreBody = agentAll.slice(from, agentAll.indexOf('static void Persist()', from));
+  assert.ok(restoreBody.length > 0, 'and it was read whole');
+  assert.ok(!restoreBody.includes('ShowBlock()'), 'the constructor path must not create the lock screen');
+  assert.ok(!restoreBody.includes('ShowTimer()'), 'nor the timer strip');
+  assert.ok(restoreBody.includes('bootSurface'), 'it hands the first surface to the pump instead');
+  assert.ok(agentAll.includes('if (bootSurface)'), 'and the pump is what puts it up');
+  assert.ok(agentAll.includes('EnsureLockScreen()'), 'a window that will not build is retried, not fatal');
+});
+
+test('the setup says so when the agent does not stay running', () => {
+  const installerDir = path.join(agentDir, 'installer');
+  const installerAll = fs.readdirSync(installerDir)
+    .filter((f) => f.endsWith('.cs'))
+    .map((f) => fs.readFileSync(path.join(installerDir, f), 'utf8'))
+    .join('\n');
+  assert.ok(installerAll.includes('AgentDeath('), 'starting is not the same as running');
+  assert.ok(installerAll.includes('Windows would not start the agent'), 'and a refused start is never silence');
+  assert.ok(!installerAll.includes('Processes.Launch(exe, "--lock");\n'), 'the launch result is checked');
+});
+
+// An extended window style is not a free-form number. Windows rejects an
+// undefined bit with ERROR_INVALID_PARAMETER, CreateWindowEx hands back nothing,
+// and the window simply never exists - which is how a lock screen that was
+// coded, compiled and installed turned out to be a plain desktop.
+test('every extended window style is one Windows knows', () => {
+  const known = new Set(['0x00000080', '0x08000000']);
+  const used = [];
+  for (const file of agentSources) {
+    const re = /ExStyle\s*\|=\s*(0x[0-9A-Fa-f]{8})/g;
+    let hit = re.exec(file.text);
+    while (hit !== null) {
+      used.push({ name: file.name, flag: hit[1].toLowerCase() });
+      hit = re.exec(file.text);
+    }
+  }
+  assert.ok(used.length >= 2, 'the lock screen and the timer strip each set one');
+  for (const one of used) {
+    assert.ok(known.has(one.flag), one.name + ' asks for ' + one.flag + ', which is not a WS_EX_* constant');
+  }
+  assert.ok(!agentAll.includes('0x00800000'), 'the bit that kept the lock screen off the screen stays gone');
+});
+
+// An owner must never be trapped by their own meter - the lock screen covers
+// everything and the Task Manager policy removes the last way out. This button
+// is the door, and it has to undo all of it, not just close a window.
+test('the settings panel can give the desktop back for good', () => {
+  const settings = agentSources.find((s) => s.name === 'SettingsForm.cs');
+  assert.ok(settings, 'the settings window is there');
+  assert.ok(settings.text.includes('Free this PC'), 'a locked-out owner has a button');
+  assert.ok(settings.text.includes('Agent.LeaveForDesktop()'), 'and it asks the agent instead of exiting on its own');
+
+  const from = agentAll.indexOf('public static void LeaveForDesktop()');
+  assert.ok(from > 0, 'the agent knows how to leave');
+  const next = agentAll.indexOf('\n        public static void ', from + 10);
+  const body = agentAll.slice(from, next > from ? next : from + 1600);
+  assert.ok(body.includes('Native.RemoveHooks()'), 'the admin key stops being swallowed');
+  assert.ok(body.includes('Native.ReleaseLockDown()'), 'Task Manager and the desktop icons are given back');
+  assert.ok(body.includes('Application.Exit()'), 'the timer process ends');
+});
+
+// "machine is not yet registered" was written in a detail line that nothing
+// pointed at, and no part of the window offered to register the PC, so the owner
+// had no way to see it or act on it. The tab has to exist, be the first one shown,
+// and the button has to report what the panel actually answered.
+test('the settings window shows whether this PC is registered', () => {
+  const settings = agentSources.find((s) => s.name === 'SettingsForm.cs');
+  const program = agentSources.find((s) => s.name === 'Program.cs');
+  assert.ok(settings.text.includes('NewPage("Registration")'), 'registration has a tab of its own');
+  assert.ok(settings.text.indexOf('NewPage("Registration")') < settings.text.indexOf('NewPage("General")'),
+    'and it opens first, so it is what the window shows');
+  assert.ok(settings.text.includes('Agent.ClaimToken()'), 'a button asks the panel right now');
+  assert.ok(settings.text.includes('Config.Token = typed'), 'and the token the panel shows can be pasted in');
+  assert.ok(settings.text.includes('NOT REGISTERED YET'), 'the not-registered state is spelled out');
+  assert.ok(settings.text.includes('REGISTERED\\r\\n'), 'and so is the registered one');
+
+  const from = program.text.indexOf('public static string ClaimToken()');
+  assert.ok(from > 0, 'the agent can claim on demand');
+  const body = program.text.slice(from, from + 1600);
+  assert.ok(body.includes('PanelClient.Hello()'), 'it asks the same question the poll asks');
+  assert.ok(body.includes('Config.Token = issued'), 'keeps the token it is handed');
+  assert.ok(body.includes('Config.Save()'), 'writes it down, so a restart does not lose it');
+  assert.ok(body.includes('Wake()'), 'and the poll picks the new state up at once');
+  assert.ok(program.text.includes('wake.Set();'), 'the wake-up really releases the poll thread');
+});
+
+// The shop's own laptop was left out of Add PC with no explanation: the candidate
+// list drops everything already added, so the one desktop the owner wanted to
+// confirm was installed was the one the dialog hid.
+test('the Add PC dialog shows the desktops already added', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app.js'), 'utf8');
+  const start = app.indexOf('async showAddPcModal()');
+  const modal = app.slice(start, app.indexOf('async addDetectedPc', start));
+  assert.ok(modal.length > 0, 'the dialog is there');
+  assert.ok(modal.includes('for (const m of existing)'), 'the desktops already on the books are listed');
+  assert.ok(modal.includes('added: true'), 'marked as added, so no second Add button appears');
+  assert.ok(app.includes('already added</span>'), 'and the Agent column says so');
+});
+
+// Two topmost windows cannot both own the top: the lock screen is full screen and
+// kept winning, so the owner saw Settings open and then be covered floor to
+// ceiling. Our own surfaces have to stand down for as long as it is open.
+test('the lock screen steps aside for the settings window', () => {
+  const program = agentSources.find((s) => s.name === 'Program.cs');
+  assert.ok(program, 'the agent is there');
+
+  const open = program.text.indexOf('static void ShowSettings()');
+  assert.ok(open > 0, 'the settings window is opened from one place');
+  const body = program.text.slice(open, open + 1400);
+  assert.ok(body.includes('HideBlock()'), 'the overlay is taken down before Settings is raised');
+  assert.ok(body.includes('HideTimer()'), 'and so is the always-on-top timer strip');
+  assert.ok(body.indexOf('HideBlock()') < body.indexOf('Native.BringToFront(settingsForm)'),
+    'both go first, then Settings comes to the front');
+  assert.ok(body.includes('ShowBlock()'), 'closing it puts the lock back when the PC is still locked');
+
+  assert.ok(program.text.includes('if (SettingsOpen) HideTimer();'),
+    'the tick does not raise the strip over an open Settings window');
+  assert.ok(program.text.includes('else ShowTimer();'),
+    'the strip is back on the next tick after it closes');
+
+  // The heartbeat says "locked" every few seconds and comes back through
+  // ShowBlock(), which is what re-covered the owner's window.
+  const show = program.text.indexOf('static void ShowBlock()');
+  assert.ok(show > 0, 'there is one place that puts the overlay up');
+  const showBody = program.text.slice(show, show + 1200);
+  assert.ok(showBody.includes('if (SettingsOpen) return;'),
+    'a locked heartbeat cannot raise the overlay over Settings');
+  assert.ok(showBody.indexOf('if (SettingsOpen) return;') < showBody.indexOf('new BlockForm()'),
+    'and it decides before anything is shown');
+
+  const login = program.text.indexOf('public static void LoginAction(string action)');
+  const loginBody = program.text.slice(login, login + 900);
+  assert.ok(loginBody.includes('if (SettingsOpen)'), 'the admin key does not put the lock back over Settings');
+  assert.ok(loginBody.indexOf('if (SettingsOpen)') < loginBody.indexOf('if (loginOpen)'),
+    'and that is decided before the password box is reopened');
+});
+
+// The DisableTaskMgr route cannot work: ...\CurrentVersion\Policies is read-only
+// for the account the shop runs as, so the value went in only while the setup had
+// an administrator token and could never be taken back at logon. Task Manager is
+// now closed as a window, which needs no rights and leaves nothing behind.
+test('Task Manager is closed while locked, never disabled by policy', () => {
+  const native = agentSources.find((s) => s.name === 'Native.cs');
+  assert.ok(native, 'Native is there');
+
+  const from = native.text.indexOf('public static void CloseTaskManager()');
+  assert.ok(from > 0, 'the agent knows how to close Task Manager');
+  const body = native.text.slice(from, from + 1200);
+  assert.ok(body.includes('GetProcessesByName("taskmgr")'), 'it looks for the real Task Manager');
+  assert.ok(body.includes('.Kill()'), 'and closes it');
+
+  const heal = native.text.indexOf('public static void ReleaseLockDown()');
+  assert.ok(heal > 0, 'the leftovers of an older build can be given back');
+  const healBody = native.text.slice(heal, heal + 900);
+  assert.ok(healBody.includes('"DisableTaskMgr"'), 'Task Manager is released');
+  assert.ok(healBody.includes('"NoDesktop"'), 'the desktop icons are released');
+  assert.ok(healBody.includes('"NoRun"'), 'and the Run dialog');
+  assert.ok(healBody.includes('RegistryHive.LocalMachine') && healBody.includes('RegistryHive.CurrentUser'),
+    'in both hives, because an older build wrote both');
+
+  assert.ok(!native.text.includes('SetValue("DisableTaskMgr"'), 'the per-user policy is never written again');
+  assert.ok(!native.text.includes('SetValue("NoDesktop"'), 'nor the hidden-icons policy');
+  assert.ok(!native.text.includes('SetValue("NoRun"'), 'nor the Run-dialog policy');
+
+  const init = agentAll.indexOf('public static void Init()');
+  const start = agentAll.indexOf('public static void Start()', init);
+  const initBody = agentAll.slice(init, start > init ? start : init + 1200);
+  assert.ok(initBody.includes('Native.ReleaseLockDown()'), 'every start gives back what a killed run left behind');
+
+  assert.ok(agentAll.includes('if (phase == Phase.Locked && Config.GetFlag("Guard", true))'),
+    'the tick only watches for Task Manager while the PC is locked and the box is ticked');
+  assert.ok(agentAll.includes('Native.CloseTaskManager()'), 'and closes it when it appears');
+
+  const installerAll = fs.readdirSync(path.join(agentDir, 'installer'))
+    .filter((f) => f.endsWith('.cs'))
+    .map((f) => fs.readFileSync(path.join(agentDir, 'installer', f), 'utf8')).join('\n');
+  assert.ok(installerAll.includes('HealPolicies()'), 'and the setup clears the leftovers while it is still elevated');
 });
 
 // ------------------------------------------------- failing windows stay failures

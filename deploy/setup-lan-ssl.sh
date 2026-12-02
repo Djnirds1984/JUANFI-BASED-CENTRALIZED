@@ -111,6 +111,15 @@ server {
 
     client_max_body_size 5m;
 
+    # The default gzip_types is text/html only, so the panel's JSON and its
+    # 690 KB app.js were going out uncompressed.
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/json application/javascript application/xml text/xml image/svg+xml;
+
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;

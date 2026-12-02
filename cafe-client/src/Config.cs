@@ -22,7 +22,7 @@ namespace JuanFiCafe
         public const string LegacyAppName = "JuanFiCafe";
         public const string ProductName = "AirCoins Cafe Client";
         public const string ExecutableName = "Aircoins_cafeclient.exe";
-        public const string Version = "1.1.1";
+        public const string Version = "1.3.0";
 
         static string dir;
         static string file;
@@ -65,6 +65,10 @@ namespace JuanFiCafe
             "AutoOff=0",
             "AutoStart=1",
             "Guard=1",
+            // A fresh install locks the desktop the moment the agent starts, even
+            // on a panel PC that the shop has not added yet. The setup passes
+            // --lock as well; this is what keeps it true after a reboot.
+            "LockOnStart=1",
             "AdminIdle=0",
 
             // Admin access
@@ -390,29 +394,72 @@ namespace JuanFiCafe
             get { return Environment.MachineName; }
         }
 
-        /// The first real NIC on the box. Cafe desktops are wired, and the panel
-        /// uses this to match the beacon against the router's ARP table.
+        /// The card the panel's router actually saw, which is the one the heartbeat
+        /// leaves through. A laptop used as a cafe PC usually has ZeroTier, Radmin,
+        /// a Hyper-V switch and Bluetooth on as well, and those either come first in
+        /// the adapter list or answer with a *locally administered* address (the 0x02
+        /// bit of the first octet). The first match here used to win, so the PC
+        /// announced a MAC the panel had never recorded - it could never claim its
+        /// own machine row, never saw the time that was sold, and stayed locked.
         public static string MacAddress
         {
             get
             {
                 if (mac != null) return mac;
                 mac = "";
+                string routed = RouteAddress();
+                string onRoute = "";
+                string live = "";
+                string physical = "";
+                string virtualAdapter = "";
                 try
                 {
                     foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
                     {
                         if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
                         if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
-                        string physical = ni.GetPhysicalAddress().ToString();
-                        if (string.IsNullOrEmpty(physical)) continue;
-                        mac = PrettyMac(physical);
-                        break;
+                        string hex = ni.GetPhysicalAddress().ToString();
+                        if (string.IsNullOrEmpty(hex) || hex.Length < 12) continue;
+                        if (IsMadeUpAddress(hex))
+                        {
+                            // Kept only in case the box has nothing else (a virtual
+                            // machine posing as a cafe PC still has to register).
+                            if (virtualAdapter.Length == 0) virtualAdapter = PrettyMac(hex);
+                            continue;
+                        }
+                        string pretty = PrettyMac(hex);
+                        if (physical.Length == 0) physical = pretty;
+                        if (live.Length == 0 && ni.OperationalStatus == OperationalStatus.Up) live = pretty;
+                        if (onRoute.Length == 0 && routed.Length > 0 && HoldsAddress(ni, routed)) onRoute = pretty;
                     }
                 }
                 catch { }
+                mac = onRoute.Length > 0 ? onRoute
+                    : live.Length > 0 ? live
+                    : physical.Length > 0 ? physical
+                    : virtualAdapter;
                 return mac;
             }
+        }
+
+        static bool HoldsAddress(NetworkInterface ni, string address)
+        {
+            try
+            {
+                foreach (UnicastIPAddressInformation one in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (one.Address.ToString() == address) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static bool IsMadeUpAddress(string hex)
+        {
+            if (hex.Length < 2) return true;
+            try { return (Convert.ToInt32(hex.Substring(0, 2), 16) & 0x02) != 0; }
+            catch { return true; }
         }
 
         static string PrettyMac(string hex)
@@ -422,13 +469,15 @@ namespace JuanFiCafe
             return string.Join(":", pairs.ToArray());
         }
 
-        /// Best-effort primary LAN address: ask the routing table which local
-        /// address would be used to reach the shop gateway.
+        /// Best-effort primary LAN address: what the routing table says about the
+        /// panel, and only when that is unknown, the first live card.
         public static string LocalIp
         {
             get
             {
                 if (lanIp != null) return lanIp;
+                lanIp = RouteAddress();
+                if (lanIp.Length > 0) return lanIp;
                 lanIp = "";
                 try
                 {
@@ -452,6 +501,57 @@ namespace JuanFiCafe
                 catch { }
                 return lanIp;
             }
+        }
+
+        static string routeIp;
+        static bool routeTried;
+
+        /// The local address the panel is really reached from. "First adapter that
+        /// is up" answered ZeroTier's 10.242.x address on a laptop whose shop LAN is
+        /// Wi-Fi, which put the wrong address in the Add dialog and made the MAC
+        /// impossible to match.
+        static string RouteAddress()
+        {
+            if (routeTried) return routeIp;
+            routeTried = true;
+            routeIp = "";
+            string host = PanelHost();
+            if (host.Length == 0) host = "1.1.1.1";
+            IPAddress target = null;
+            if (!IPAddress.TryParse(host, out target))
+            {
+                try
+                {
+                    foreach (IPAddress one in Dns.GetHostAddresses(host))
+                    {
+                        if (one.AddressFamily == AddressFamily.InterNetwork) { target = one; break; }
+                    }
+                }
+                catch { }
+            }
+            if (target == null) return routeIp;
+            try
+            {
+                using (Socket probe = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+                {
+                    // connect() sends nothing: it only asks the routing table which
+                    // local address it would put on a packet for the panel.
+                    probe.Connect(new IPEndPoint(target, 53));
+                    IPEndPoint here = probe.LocalEndPoint as IPEndPoint;
+                    if (here != null && !IPAddress.IsLoopback(here.Address)) routeIp = here.Address.ToString();
+                }
+            }
+            catch { }
+            return routeIp;
+        }
+
+        static string PanelHost()
+        {
+            string url = ServerUrl;
+            if (url.Length == 0) return "";
+            if (url.IndexOf("://") < 0) url = "http://" + url;
+            try { return new Uri(url).Host; }
+            catch { return ""; }
         }
 
         /// One per process. The panel compares it with the last one it saw: a new

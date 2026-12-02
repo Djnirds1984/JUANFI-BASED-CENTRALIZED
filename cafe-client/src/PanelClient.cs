@@ -132,6 +132,14 @@ namespace JuanFiCafe
             return Send("POST", Config.PanelApi("/agent/hello"), json, null);
         }
 
+        /// "Start the time the shop already sold me." Nothing is bought here, so
+        /// this is the only call that turns the meter on without money.
+        public static Reply UseTime(string token)
+        {
+            return Send("POST", Config.PanelApi("/agent/use-time"),
+                "{\"hostname\":" + MiniJson.Quote(Config.Hostname) + "}", token);
+        }
+
         public static Reply Heartbeat(string token)
         {
             string json = "{" +

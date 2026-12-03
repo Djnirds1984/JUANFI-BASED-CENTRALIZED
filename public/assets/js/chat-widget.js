@@ -72,7 +72,9 @@
 		send: 'M2.01 21L23 12 2.01 3 2 10l15 2-15 2z'
 	};
 
-	var root, fab, badge, panel, list, textarea, sendBtn, attachBtn, fileInput, imagePreview, previewImg, previewName, errorBox;
+	var root, fab, badge, panel, list, textarea, sendBtn, attachBtn, fileInput, imagePreview, previewImg, previewName, errorBox, statusLine, assistLine, talkBtn, typingRow;
+	var aiState = 'bot';
+	var TALK_TO_HUMAN_TEXT = 'Can I talk to a human staff member please?';
 
 	function buildUi() {
 		root = el('div', 'chat-widget-root');
@@ -93,6 +95,7 @@
 		title.appendChild(icon(ICONS.chat));
 		title.appendChild(document.createTextNode('Chat with Admin'));
 		var status = el('span', 'chat-admin-status', 'We usually reply within a few minutes');
+		statusLine = status;
 		headerText.appendChild(title);
 		headerText.appendChild(status);
 		var closeBtn = el('button', 'chat-panel-close', '\u00d7');
@@ -103,6 +106,18 @@
 		header.appendChild(closeBtn);
 
 		list = el('div', 'chat-messages');
+
+		/*
+		 * The assistant answers here, but the customer must always be one tap away
+		 * from a person. The line disappears once a human owns the chat, because
+		 * at that point saying "answered automatically" would be a lie.
+		 */
+		assistLine = el('div', 'chat-assist-line');
+		assistLine.appendChild(el('span', '', 'Answered automatically. May make mistakes.'));
+		talkBtn = el('button', 'chat-human-btn', 'Talk to a human');
+		talkBtn.type = 'button';
+		talkBtn.addEventListener('click', talkToHuman);
+		assistLine.appendChild(talkBtn);
 
 		var composer = el('div', 'chat-composer');
 		imagePreview = el('div', 'chat-image-preview');
@@ -160,6 +175,7 @@
 
 		panel.appendChild(header);
 		panel.appendChild(list);
+		panel.appendChild(assistLine);
 		panel.appendChild(composer);
 
 		var lightbox = el('div', 'chat-lightbox');
@@ -247,6 +263,8 @@
 			})
 			.then(function (data) {
 				(data.messages || []).forEach(function (msg) { appendMessage(msg); });
+				if (data.thread) setAiState(data.thread.ai_state);
+				setTyping(!!data.aiPending);
 				if (isOpen) {
 					if (data.unread) clearUnread();
 				} else {
@@ -277,7 +295,9 @@
 		var emptyEl = list.querySelector('.chat-empty');
 		if (emptyEl) emptyEl.remove();
 
-		var wrap = el('div', 'chat-msg ' + (msg.sender === 'admin' ? 'admin' : 'user'));
+		var isBot = msg.sender === 'bot';
+		if (isBot) setTyping(false);
+		var wrap = el('div', 'chat-msg ' + (msg.sender === 'admin' ? 'admin' : isBot ? 'bot' : 'user'));
 		var bubble = el('div', 'chat-bubble');
 		if (msg.image_path) {
 			var img = el('img');
@@ -291,10 +311,59 @@
 		}
 		wrap.appendChild(bubble);
 		var meta = formatTime(msg.created_at);
-		if (meta) wrap.appendChild(el('div', 'chat-meta', meta));
+		var who = isBot ? 'Assistant' : '';
+		if (who || meta) wrap.appendChild(el('div', 'chat-meta', who && meta ? who + ' \u00b7 ' + meta : who || meta));
 		list.appendChild(wrap);
 		if (msg.id > lastId) lastId = msg.id;
 		scrollToBottom();
+	}
+
+	/** Same state words the panel shows, reduced to what a customer needs. */
+	function setAiState(state) {
+		aiState = state || 'bot';
+		var auto = aiState === 'bot';
+		if (statusLine) {
+			statusLine.textContent = auto
+				? 'Assistant replies instantly \u00b7 ask for a human anytime'
+				: 'A staff member will reply here';
+		}
+		if (assistLine) assistLine.classList.toggle('hide', !auto);
+	}
+
+	/* Three dots while a reply is being written, so the customer waits instead
+	 * of sending the same question again. */
+	function setTyping(show) {
+		if (!list) return;
+		if (show) {
+			if (!typingRow) {
+				typingRow = el('div', 'chat-msg bot chat-typing');
+				var bubble = el('div', 'chat-bubble');
+				var dots = el('div', 'chat-dots');
+				dots.appendChild(el('span'));
+				dots.appendChild(el('span'));
+				dots.appendChild(el('span'));
+				bubble.appendChild(dots);
+				bubble.setAttribute('aria-label', 'Assistant is typing');
+				typingRow.appendChild(bubble);
+			}
+			if (!typingRow.parentNode) {
+				list.appendChild(typingRow);
+				scrollToBottom();
+			}
+			return;
+		}
+		if (typingRow && typingRow.parentNode) typingRow.parentNode.removeChild(typingRow);
+	}
+
+	/**
+	 * One tap to a person. It sends the request as an ordinary customer message
+	 * on purpose: the chat service already recognises "talk to a human", stops
+	 * the assistant and raises the conversation for the admin, so the widget
+	 * needs no privileged route of its own.
+	 */
+	function talkToHuman() {
+		if (!hasIdentity() || sending) return;
+		postText(TALK_TO_HUMAN_TEXT);
 	}
 
 	function scrollToBottom() {
@@ -309,6 +378,10 @@
 		}
 		var text = textarea.value.trim();
 		if (!text || sending) return;
+		postText(text);
+	}
+
+	function postText(text) {
 		setBusy(true);
 		fetch(API + '/messages', {
 			method: 'POST',

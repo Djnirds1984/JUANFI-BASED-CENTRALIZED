@@ -64,6 +64,67 @@ function mergeBatchedCoinSales(database: Database.Database): void {
   }
 }
 
+/*
+ * The help articles the support responder starts with.
+ *
+ * They are written as facts a staff member would state, not as a script: the
+ * responder rephrases them in the customer's own language. The keyword column
+ * is what makes them findable, so it carries the Tagalog/Taglish words a
+ * customer actually types ("wala", "bayad", "hulog") next to the English ones.
+ * Each title is unique, so the seed runs once and an edited article survives
+ * every restart.
+ */
+const SUPPORT_KB_SEED: Array<{ title: string; keywords: string; answer: string; lang: string }> = [
+  {
+    title: 'No internet after paying',
+    keywords: 'internet connect connection paid bayad wala hindi makaconnect browse load page',
+    answer: 'Ask the customer to open the shop WiFi again and press CONNECT on the portal. If the portal already shows time left, have them tap RESUME. If the time left shows zero, the paid time was used up and a new load is needed.',
+    lang: 'auto',
+  },
+  {
+    title: 'Session paused automatically',
+    keywords: 'pause paused nakatigil nawala oras stop freeze resume',
+    answer: 'A session pauses by itself when the phone drops off the WiFi, so the paid time is not wasted. Opening the portal again and pressing RESUME brings the time back.',
+    lang: 'auto',
+  },
+  {
+    title: 'Time disappeared after moving to another access point',
+    keywords: 'time disappeared nawala oras lipat roam another ssid transfer moved',
+    answer: 'When the phone moves to another WiFi access point in the shop the session has to be restored to the new connection. The portal restores it by itself on the next refresh; if it does not, staff can re-send the time to the router.',
+    lang: 'auto',
+  },
+  {
+    title: 'Coin was inserted but not counted',
+    keywords: 'coin coins barya piso hulog slot not counted hindi pumasok bayad machine',
+    answer: 'Coins are counted by the machine the customer is standing next to. If a coin did not register, the customer should not drop more coins; staff will check the machine counter and credit what was dropped.',
+    lang: 'auto',
+  },
+  {
+    title: 'INSERT COIN says busy or offline',
+    keywords: 'insert coin busy offline machine vendo slot not working unavailable error',
+    answer: 'INSERT COIN is busy while another customer is still using that machine slot, and offline when the machine has stopped reporting. Waiting for the slot to clear, or moving to another machine on the same network, usually fixes it.',
+    lang: 'auto',
+  },
+  {
+    title: 'Free trial already used today',
+    keywords: 'trial free libre try subok used na gamit one per day',
+    answer: 'The free trial is one per device per day. A second request on the same device or the same connection is refused until the next day, and a voucher is the way to continue today.',
+    lang: 'auto',
+  },
+  {
+    title: 'Connection is slow',
+    keywords: 'slow mabagal lag buffering video streaming speed',
+    answer: 'Speed depends on the plan the customer bought and on how many devices are connected at once. Disconnecting unused phones and moving closer to the access point usually helps; if it stays slow, staff will check the network.',
+    lang: 'auto',
+  },
+  {
+    title: 'Still on the login page after paying',
+    keywords: 'login page stuck portal redirect captive cannot open wifi sign in',
+    answer: 'The phone keeps showing the login page when it is still holding the old WiFi session. Turning the WiFi off and on, or opening the portal again, refreshes it; the panel still has the paid time and it is not lost.',
+    lang: 'auto',
+  },
+];
+
 export function initializeDatabase(): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS routers (
@@ -419,6 +480,19 @@ export function initializeDatabase(): void {
       company_name TEXT NOT NULL DEFAULT 'MikroTik',
       logo_path TEXT NOT NULL DEFAULT '',
       portal_banner TEXT NOT NULL DEFAULT '',
+      -- Support responder policy. Off until the operator turns it on, because a
+      -- shop that starts answering customers with a bot should be a decision,
+      -- not a side effect of an upgrade. The model API key is pasted on this
+      -- same screen, so it is stored here; GEMINI_API_KEY in .env still wins,
+      -- which keeps a deployment-only key possible and lets a shop rotate the
+      -- key from the panel without a shell. Either way it is write-only over
+      -- the API and is never placed in a prompt or a chat message.
+      ai_support_enabled INTEGER NOT NULL DEFAULT 0,
+      ai_support_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+      ai_support_language TEXT NOT NULL DEFAULT 'auto',
+      ai_support_autofix INTEGER NOT NULL DEFAULT 1,
+      ai_support_max_fixes_per_hour INTEGER NOT NULL DEFAULT 3,
+      gemini_api_key TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -457,6 +531,17 @@ export function initializeDatabase(): void {
       last_message_at TEXT,
       last_preview TEXT NOT NULL DEFAULT '',
       unread_admin INTEGER NOT NULL DEFAULT 0,
+      -- Who is answering this conversation right now: 'bot' while the support
+      -- responder owns it, 'human' once an admin replies, 'paused' after a
+      -- handover (the pause has a deadline so a stale thread can recover).
+      ai_state TEXT NOT NULL DEFAULT 'bot',
+      -- The operator can switch the responder off per conversation without
+      -- taking the thread over themselves.
+      ai_enabled INTEGER NOT NULL DEFAULT 1,
+      ai_paused_until TEXT,
+      ai_turns INTEGER NOT NULL DEFAULT 0,
+      ai_summary TEXT NOT NULL DEFAULT '',
+      ai_last_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(mac, router_id)
     );
@@ -466,16 +551,49 @@ export function initializeDatabase(): void {
     CREATE TABLE IF NOT EXISTS chat_messages (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       thread_id INTEGER NOT NULL,
+      -- 'user' (customer portal), 'admin' (staff) or 'bot' (support responder).
       sender TEXT NOT NULL,
       body TEXT NOT NULL DEFAULT '',
       image_path TEXT NOT NULL DEFAULT '',
       read_by_admin INTEGER NOT NULL DEFAULT 0,
       read_by_user INTEGER NOT NULL DEFAULT 0,
+      -- JSON kept beside the message: which self-service fix the responder ran
+      -- (or why its answer was withheld). Admin tooling only.
+      meta TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (thread_id) REFERENCES chat_threads(id) ON DELETE CASCADE
     );
 
     CREATE INDEX IF NOT EXISTS idx_chat_messages_thread ON chat_messages(thread_id, id);
+
+    -- Audit trail of every action the support responder took on a device. It is
+    -- also the rate-limit ledger: the hourly caps are counted from here, so a
+    -- restart cannot hand a customer a fresh allowance.
+    CREATE TABLE IF NOT EXISTS support_actions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      thread_id INTEGER NOT NULL,
+      router_id INTEGER NOT NULL DEFAULT 0,
+      mac TEXT NOT NULL DEFAULT '',
+      action TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      ok INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_support_actions_thread ON support_actions(thread_id, created_at DESC);
+
+    -- The shop's own answers, edited in Panel Settings. The responder is given
+    -- the few articles that match the customer's words and told to answer from
+    -- them, so replies match this shop instead of generic internet advice.
+    CREATE TABLE IF NOT EXISTS support_kb (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL UNIQUE,
+      keywords TEXT NOT NULL DEFAULT '',
+      answer TEXT NOT NULL DEFAULT '',
+      lang TEXT NOT NULL DEFAULT 'auto',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
 
     /*
      * ---- Customer wallet -----------------------------------------------------
@@ -893,6 +1011,26 @@ export function initializeDatabase(): void {
   db.exec('UPDATE system_settings SET trial_minutes = 1440 WHERE trial_minutes > 1440');
   db.exec('UPDATE system_settings SET trial_minutes = 15 WHERE trial_minutes IS NULL OR trial_minutes < 1');
 
+  // Support responder policy columns, for databases created before it existed.
+  if (!sysCols.some((c: any) => c.name === 'ai_support_enabled')) {
+    db.exec('ALTER TABLE system_settings ADD COLUMN ai_support_enabled INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!sysCols.some((c: any) => c.name === 'ai_support_model')) {
+    db.exec("ALTER TABLE system_settings ADD COLUMN ai_support_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash'");
+  }
+  if (!sysCols.some((c: any) => c.name === 'ai_support_language')) {
+    db.exec("ALTER TABLE system_settings ADD COLUMN ai_support_language TEXT NOT NULL DEFAULT 'auto'");
+  }
+  if (!sysCols.some((c: any) => c.name === 'ai_support_autofix')) {
+    db.exec('ALTER TABLE system_settings ADD COLUMN ai_support_autofix INTEGER NOT NULL DEFAULT 1');
+  }
+  if (!sysCols.some((c: any) => c.name === 'ai_support_max_fixes_per_hour')) {
+    db.exec('ALTER TABLE system_settings ADD COLUMN ai_support_max_fixes_per_hour INTEGER NOT NULL DEFAULT 3');
+  }
+  if (!sysCols.some((c: any) => c.name === 'gemini_api_key')) {
+    db.exec("ALTER TABLE system_settings ADD COLUMN gemini_api_key TEXT NOT NULL DEFAULT ''");
+  }
+
   const deviceCols = db.prepare("PRAGMA table_info('active_devices')").all() as any[];
   if (!deviceCols.some((c: any) => c.name === 'custom_hostname')) {
     db.exec("ALTER TABLE active_devices ADD COLUMN custom_hostname TEXT NOT NULL DEFAULT ''");
@@ -1082,6 +1220,42 @@ export function initializeDatabase(): void {
   }
   if (!chatThreadCols.some((c: any) => c.name === 'client_ip_at')) {
     db.exec('ALTER TABLE chat_threads ADD COLUMN client_ip_at TEXT');
+  }
+
+  // Support responder state. Existing conversations start owned by the bot
+  // (everything before this build was answered by an admin, so nothing changes
+  // for a thread the admin is already inside: their next reply flips it to
+  // 'human').
+  if (!chatThreadCols.some((c: any) => c.name === 'ai_state')) {
+    db.exec("ALTER TABLE chat_threads ADD COLUMN ai_state TEXT NOT NULL DEFAULT 'bot'");
+  }
+  if (!chatThreadCols.some((c: any) => c.name === 'ai_enabled')) {
+    db.exec('ALTER TABLE chat_threads ADD COLUMN ai_enabled INTEGER NOT NULL DEFAULT 1');
+  }
+  if (!chatThreadCols.some((c: any) => c.name === 'ai_paused_until')) {
+    db.exec('ALTER TABLE chat_threads ADD COLUMN ai_paused_until TEXT');
+  }
+  if (!chatThreadCols.some((c: any) => c.name === 'ai_turns')) {
+    db.exec('ALTER TABLE chat_threads ADD COLUMN ai_turns INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!chatThreadCols.some((c: any) => c.name === 'ai_summary')) {
+    db.exec("ALTER TABLE chat_threads ADD COLUMN ai_summary TEXT NOT NULL DEFAULT ''");
+  }
+  if (!chatThreadCols.some((c: any) => c.name === 'ai_last_at')) {
+    db.exec('ALTER TABLE chat_threads ADD COLUMN ai_last_at TEXT');
+  }
+
+  const chatMessageCols = db.prepare("PRAGMA table_info('chat_messages')").all() as any[];
+  if (chatMessageCols.length && !chatMessageCols.some((c: any) => c.name === 'meta')) {
+    db.exec("ALTER TABLE chat_messages ADD COLUMN meta TEXT NOT NULL DEFAULT ''");
+  }
+
+  // Seeded once per title; an edited article keeps the operator's wording.
+  const seedArticle = db.prepare(
+    'INSERT OR IGNORE INTO support_kb (title, keywords, answer, lang) VALUES (?, ?, ?, ?)',
+  );
+  for (const article of SUPPORT_KB_SEED) {
+    seedArticle.run(article.title, article.keywords, article.answer, article.lang);
   }
 
   const allFiles = listHotspotFiles();

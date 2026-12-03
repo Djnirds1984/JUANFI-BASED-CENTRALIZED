@@ -616,6 +616,42 @@ test('the lock screen has a button that starts held time', () => {
     'the Pisonet row offers Use time when the bank has something in it');
 });
 
+// --------------------------------------------------------- the coin hardware
+//
+// The board in pisonet-nodemcu exists so the pulse wire never reaches the PC's
+// RS-232 pins: it counts the pulse and hands the PC one byte. Either end of
+// that contract drifting loses coins without saying anything, so both files are
+// pinned here.
+
+test('the PisoNet firmware turns a pulse on any GPIO into one byte for the PC', () => {
+  const folder = path.join(__dirname, '..', 'pisonet-nodemcu');
+  const firmware = fs.readFileSync(path.join(folder, 'pisonet_nodemcu', 'main.cpp'), 'utf8');
+  const ini = fs.readFileSync(path.join(folder, 'platformio.ini'), 'utf8');
+
+  assert.ok(ini.includes('src_dir = pisonet_nodemcu'), 'the board firmware has a project of its own');
+  assert.ok(firmware.includes('Serial.write((uint8_t)cfg.pulseByte)'), 'one byte per coin, and nothing else is written');
+  assert.ok(firmware.includes('attachInterrupt('), 'the pin is read by interrupt, so a pulse is never missed');
+  assert.ok(firmware.includes('bounceSkips++'), 'a bouncing contact is ignored rather than sold twice');
+  assert.ok(firmware.includes('INPUT_PULLUP'), 'the line rests high, so a coin is a falling edge');
+  assert.ok(firmware.includes('"D1"') && firmware.includes('"D5"') && firmware.includes('"D7"'),
+    'the pulse pin is chosen from the board page, not assumed');
+  assert.ok(firmware.includes('COIN_DEBUG 0'), 'nothing is printed in a shop, where a printed byte is money');
+  assert.ok(firmware.includes('WiFi.softAP'), 'the pin is set on the board itself, with no shop network needed');
+});
+
+test('the PC listens on the board COM port and ignores what it says at boot', () => {
+  const coin = agentSources.find((s) => s.name === 'CoinSerial.cs');
+  const settings = agentSources.find((s) => s.name === 'SettingsForm.cs');
+
+  assert.ok(coin.text.includes('Settle(open, name);'), 'boot noise is dropped before a byte is counted');
+  assert.ok(coin.text.includes('const int SettleMs = 2500;'), 'for the couple of seconds a board takes to boot');
+  assert.ok(coin.text.includes('open.ReadExisting()'), 'by reading what is waiting and throwing it away');
+  assert.ok(coin.text.includes('if (wanted >= 0 && value != wanted) continue;'), 'only the configured byte buys time');
+  assert.ok(coin.text.includes('PinMode'), 'the motherboard pin path is still there for a direct wire');
+  assert.ok(settings.text.includes('USB serial (adapter, NodeMCU)'), 'the Coin tab names the board');
+  assert.ok(settings.text.includes('Pulse byte 1-255'), 'and says the byte is a number, not a letter');
+});
+
 // ------------------------------------------------------- panel/agent contract
 //
 // The C# agent and the TypeScript panel are written in different languages and run

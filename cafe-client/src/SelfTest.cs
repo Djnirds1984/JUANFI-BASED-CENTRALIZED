@@ -61,6 +61,7 @@ namespace JuanFiCafe
             Expect(report, ref failures, "version comparison", VersionOrder);
             Expect(report, ref failures, "admin hotkey parsing", Hotkeys);
             Expect(report, ref failures, "panel reply parsing", PanelReply);
+            Expect(report, ref failures, "coin pulse edges", PulseEdges);
 
             try { Directory.Delete(sandbox, true); }
             catch { }
@@ -342,6 +343,23 @@ namespace JuanFiCafe
             Dictionary<string, object> inner = nested as Dictionary<string, object>;
             if (inner == null) return "a nested object did not parse to an object";
             if (MiniJson.Str(inner, "b", "") != "c") return "a nested value was lost";
+            return null;
+        }
+        // --------------------------------------------------------- the coin slot
+
+        /// Evidence the coin slot works without a coin slot on the bench: whether a
+        /// line change is a coin is a pure function, so a wrong edge is caught here
+        /// rather than in a shop where every coin quietly counts twice.
+        static string PulseEdges()
+        {
+            if (!CoinSerial.ShouldCount(true, false, "fall")) return "a falling edge was missed";
+            if (CoinSerial.ShouldCount(false, true, "fall")) return "a rising edge was counted as a coin";
+            if (CoinSerial.ShouldCount(true, true, "fall")) return "a steady high line counted";
+            if (!CoinSerial.ShouldCount(false, true, "rise")) return "a rising edge was missed";
+            if (!CoinSerial.ShouldCount(false, true, "both")) return "either edge did not count";
+            if (CoinSerial.ShouldCount(false, false, "both")) return "a steady low line counted";
+            if (CoinSerial.ShouldCount(null, false, "fall")) return "the first reading of a line was counted as a coin";
+            if (CoinSerial.ShouldCount(null, true, "rise")) return "the first reading of a line was counted as a coin";
             return null;
         }
     }

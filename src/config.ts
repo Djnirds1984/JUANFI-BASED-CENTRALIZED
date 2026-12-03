@@ -81,4 +81,11 @@ export const config = {
   autoPauseOfflineGraceSec: process.env.AUTO_PAUSE_OFFLINE_GRACE_SEC === '0'
     ? 0
     : Math.max(1, parseInt(process.env.AUTO_PAUSE_OFFLINE_GRACE_SEC || '90', 10) || 90),
+  // Support responder. The key is read here and NOWHERE else is it persisted:
+  // it is never written to the database, never returned by an API and never
+  // placed in a prompt or a chat message. AI_SUPPORT_ENABLED=0 is the emergency
+  // switch that silences the responder without touching the panel.
+  geminiApiKey: (process.env.GEMINI_API_KEY || '').trim(),
+  geminiModel: (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+  aiSupportEnabled: !/^(0|false|off|no)$/i.test(String(process.env.AI_SUPPORT_ENABLED || '1').trim()),
 };

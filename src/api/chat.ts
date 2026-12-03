@@ -4,6 +4,7 @@ import path from 'path';
 import { getDb } from '../database';
 import { authMiddleware } from '../middleware/auth';
 import { vendoCandidates, vendoForClient } from '../services/vendoRoster';
+import { aiPendingFor, queueReply } from '../services/aiSupport';
 import type { ClientVendo } from '../services/vendoRoster';
 import type { VendoCandidate } from '../services/vendoAutoSelect';
 
@@ -137,28 +138,37 @@ function allowRate(key: string, limit: number, windowMs: number): boolean {
   return true;
 }
 
-function insertMessage(thread: any, sender: 'user' | 'admin', body: string, imagePath: string) {
+type ChatSender = 'user' | 'admin' | 'bot';
+
+function insertMessage(thread: any, sender: ChatSender, body: string, imagePath: string, meta = '') {
   const db = getDb();
-  const readByAdmin = sender === 'admin' ? 1 : 0;
+  // A message unread by the side that did NOT write it: staff do not need a
+  // badge for their own answer, a customer gets one for an answer from staff or
+  // from the support responder.
+  const readByAdmin = sender === 'user' ? 0 : 1;
   const readByUser = sender === 'user' ? 1 : 0;
   const info = db
     .prepare(
-      'INSERT INTO chat_messages (thread_id, sender, body, image_path, read_by_admin, read_by_user) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO chat_messages (thread_id, sender, body, image_path, read_by_admin, read_by_user, meta) VALUES (?, ?, ?, ?, ?, ?, ?)',
     )
-    .run(thread.id, sender, body, imagePath, readByAdmin, readByUser);
+    .run(thread.id, sender, body, imagePath, readByAdmin, readByUser, meta);
 
+  const preview = previewFor(body, imagePath);
   if (sender === 'user') {
     db.prepare(
       "UPDATE chat_threads SET last_message_at = datetime('now'), last_preview = ?, unread_admin = unread_admin + 1 WHERE id = ?",
-    ).run(previewFor(body, imagePath), thread.id);
+    ).run(preview, thread.id);
   } else {
+    // An admin reply takes the conversation over: from that moment the support
+    // responder must not talk over them.
+    const takeover = sender === 'admin' ? ", ai_state = 'human', ai_paused_until = NULL, ai_summary = ''" : '';
     db.prepare(
-      "UPDATE chat_threads SET last_message_at = datetime('now'), last_preview = ? WHERE id = ?",
-    ).run(previewFor(body, imagePath), thread.id);
+      `UPDATE chat_threads SET last_message_at = datetime('now'), last_preview = ?${takeover} WHERE id = ?`,
+    ).run(preview, thread.id);
   }
 
   return db
-    .prepare('SELECT id, thread_id, sender, body, image_path, created_at FROM chat_messages WHERE id = ?')
+    .prepare('SELECT id, thread_id, sender, body, image_path, created_at, meta FROM chat_messages WHERE id = ?')
     .get(info.lastInsertRowid) as any;
 }
 
@@ -183,17 +193,26 @@ router.get('/thread', (req: Request, res: Response) => {
     const after = parseInt(String(req.query.after || '0'), 10) || 0;
     const messages = db
       .prepare(
-        'SELECT id, sender, body, image_path, created_at FROM chat_messages WHERE thread_id = ? AND id > ? ORDER BY id ASC LIMIT 200',
+        'SELECT id, sender, body, image_path, created_at, meta FROM chat_messages WHERE thread_id = ? AND id > ? ORDER BY id ASC LIMIT 200',
       )
       .all(thread.id, after);
     const unread = db
-      .prepare("SELECT COUNT(*) AS n FROM chat_messages WHERE thread_id = ? AND sender = 'admin' AND read_by_user = 0")
+      .prepare("SELECT COUNT(*) AS n FROM chat_messages WHERE thread_id = ? AND sender <> 'user' AND read_by_user = 0")
       .get(thread.id) as any;
 
     res.json({
-      thread: { id: thread.id, mac: thread.mac, router_id: thread.router_id },
+      thread: {
+        id: thread.id,
+        mac: thread.mac,
+        router_id: thread.router_id,
+        ai_state: thread.ai_state,
+        ai_paused_until: thread.ai_paused_until,
+      },
       messages,
       unread: unread?.n || 0,
+      // The widget draws typing dots while a reply is being written. This is
+      // in-process state, so it goes out with the poll instead of a new route.
+      aiPending: aiPendingFor(thread.id),
     });
   } catch (error: any) {
     console.error('Chat thread error:', error);
@@ -221,6 +240,9 @@ router.post('/messages', (req: Request, res: Response) => {
     const thread = ensureThread(mac, parseRouterId(req.body?.routerId));
     rememberClientIp(thread, req.body?.ip);
     const message = insertMessage(thread, 'user', body, '');
+    // Answer the browser first, then let the responder think. The customer's
+    // send never waits for a model call.
+    queueReply(thread.id);
     res.json({ message });
   } catch (error: any) {
     console.error('Chat send error:', error);
@@ -256,6 +278,9 @@ router.post(
       const thread = ensureThread(mac, parseRouterId(req.query.routerId));
       rememberClientIp(thread, req.query.ip);
       const message = insertMessage(thread, 'user', '', imagePath);
+      // No vision in this version: the responder posts a short "staff will look
+      // at this" note and hands the thread over (see services/aiSupport.ts).
+      queueReply(thread.id);
       res.json({ message });
     } catch (error: any) {
       console.error('Chat image error:', error);
@@ -297,6 +322,7 @@ router.get('/threads', (_req: Request, res: Response) => {
       .prepare(
         `SELECT t.id, t.mac, t.router_id, t.client_ip, t.client_ip_at,
                 t.last_message_at, t.last_preview, t.unread_admin, t.created_at,
+                t.ai_state, t.ai_enabled, t.ai_paused_until, t.ai_turns, t.ai_summary, t.ai_last_at,
                 r.name AS router_name
          FROM chat_threads t
          LEFT JOIN routers r ON r.id = t.router_id
@@ -336,18 +362,29 @@ router.get('/threads/:id/messages', (req: Request, res: Response) => {
     const messages = before
       ? db
           .prepare(
-            'SELECT id, thread_id, sender, body, image_path, created_at FROM chat_messages WHERE thread_id = ? AND id < ? ORDER BY id DESC LIMIT 50',
+            'SELECT id, thread_id, sender, body, image_path, created_at, meta FROM chat_messages WHERE thread_id = ? AND id < ? ORDER BY id DESC LIMIT 50',
           )
           .all(id, before)
           .reverse()
       : db
           .prepare(
-            'SELECT id, thread_id, sender, body, image_path, created_at FROM chat_messages WHERE thread_id = ? ORDER BY id DESC LIMIT 50',
+            'SELECT id, thread_id, sender, body, image_path, created_at, meta FROM chat_messages WHERE thread_id = ? ORDER BY id DESC LIMIT 50',
           )
           .all(id)
           .reverse();
 
-    res.json({ thread, messages });
+    // The audit trail of what the responder did on this device, so the admin can
+    // see exactly which fix was attempted and whether it worked.
+    let actions: any[] = [];
+    try {
+      actions = db.prepare(
+        'SELECT id, action, detail, ok, created_at FROM support_actions WHERE thread_id = ? ORDER BY id DESC LIMIT 20',
+      ).all(id) as any[];
+    } catch {
+      actions = [];
+    }
+
+    res.json({ thread, messages, actions });
   } catch (error: any) {
     console.error('Chat messages error:', error);
     res.status(500).json({ error: error.message });
@@ -406,6 +443,32 @@ router.post(
     }
   },
 );
+
+// Hand the conversation back to the responder, or take it away from it without
+// writing a reply first. Clearing the hold matters: an admin releasing a thread
+// expects the next customer message to be answered, not to wait out the
+// handover window the escalation left behind.
+router.post('/threads/:id/ai', (req: Request, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const db = getDb();
+    const thread = db.prepare('SELECT id FROM chat_threads WHERE id = ?').get(id) as any;
+    if (!thread) {
+      res.status(404).json({ error: 'Conversation not found' });
+      return;
+    }
+    const on = req.body?.on !== false;
+    db.prepare(
+      `UPDATE chat_threads
+       SET ai_enabled = ?, ai_state = ?, ai_paused_until = NULL, ai_summary = ''
+       WHERE id = ?`,
+    ).run(on ? 1 : 0, on ? 'bot' : 'human', id);
+    res.json({ ok: true, on });
+  } catch (error: any) {
+    console.error('Chat AI toggle error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
 
 router.post('/threads/:id/read', (req: Request, res: Response) => {
   try {

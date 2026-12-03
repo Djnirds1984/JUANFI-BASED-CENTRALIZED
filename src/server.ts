@@ -13,6 +13,8 @@ import { startActiveDeviceSync, stopActiveDeviceSync } from './services/activeDe
 import { startPppBillingSweep, stopPppBillingSweep } from './services/pppBilling';
 import { startCafeTicker, stopCafeTicker } from './services/cafe';
 import { startCafeDiscovery, stopCafeDiscovery } from './services/cafeDiscovery';
+import { geminiApiKey, geminiKeySource } from './services/aiConfig';
+import { resumeIdleThreads } from './services/aiSupport';
 import { mikroTikService } from './services/mikrotik';
 import { startRadiusServer, stopRadiusServer, hasRadiusClients } from './services/radiusServer';
 import { startHotspotExpirySweep, stopHotspotExpirySweep } from './services/hotspotExpiry';
@@ -36,6 +38,7 @@ import radiusSettingsRoutes from './api/radiusSettings';
 import toolsRoutes from './api/tools';
 import settingsRoutes from './api/settings';
 import chatRoutes from './api/chat';
+import supportKbRoutes from './api/supportKb';
 import salesRoutes from './api/sales';
 import walletRoutes from './api/wallet';
 import cafeRoutes from './api/cafe';
@@ -93,6 +96,7 @@ app.use('/api/radius', radiusSettingsRoutes);
 app.use('/api/tools', toolsRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/chat', chatRoutes);
+app.use('/api/support-kb', supportKbRoutes);
 app.use('/api/sales', salesRoutes);
 app.use('/api/wallet', walletRoutes);
 app.use('/api/cafe', cafeRoutes);
@@ -164,6 +168,21 @@ async function bootstrap(): Promise<void> {
     console.log('Starting pisonet meter...');
     startCafeTicker(10);
     startCafeDiscovery();
+
+    // The key may be pasted later on Settings > AI Support, so "absent" here is
+    // only a note, not a failure - the toggle simply cannot be turned on yet.
+    const aiKey = geminiApiKey();
+    if (aiKey) {
+      console.log(`Support responder: Gemini key present (${geminiKeySource() === 'env' ? '.env' : 'panel'}); the panel toggle decides if it answers`);
+    } else {
+      console.log('Support responder: no API key yet - paste one in Settings > AI Support, or set GEMINI_API_KEY');
+    }
+
+    // A chat that was handed to staff while the shop was away keeps its
+    // unanswered message. Once that hold is over the responder takes it back,
+    // so a customer who complained once is not met with silence forever.
+    const resumedChats = aiKey ? resumeIdleThreads() : 0;
+    if (resumedChats) console.log(`Support responder: picking up ${resumedChats} chat(s) that were waiting for staff`);
 
     console.log('Checking Turso cloud sync...');
     const tursoPull = await turso.pullIfLocalEmpty();

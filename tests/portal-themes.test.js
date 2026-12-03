@@ -280,6 +280,20 @@ function settingsApi(initial = {}) {
       // settings.ts validates the trial ceiling against the real constant; the
       // sandbox has no module tree of its own to resolve it from.
       if (name === '../services/trial') return { MAX_TRIAL_MINUTES: 1440 };
+      // The responder's settings reader is a database lookup of its own; the
+      // sandbox answers it with the factory defaults these tests assume.
+      if (name === '../services/aiConfig') {
+        return {
+          AI_MAX_FIXES_LIMIT: 20,
+          normalizeApiKey(value) { return /^[A-Za-z0-9_.-]{20,200}$/.test(String(value || '').trim()) ? String(value).trim() : ''; },
+          getAiSettings() {
+            return {
+              enabled: false, model: 'gemini-2.5-flash', language: 'auto', autofix: true,
+              maxFixesPerHour: 3, keyPresent: false, keySource: '', keyHint: '',
+            };
+          },
+        };
+      }
       return require(name);
     },
   });

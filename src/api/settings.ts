@@ -4,6 +4,7 @@ import path from 'path';
 import { getDb } from '../database';
 import { authMiddleware } from '../middleware/auth';
 import { MAX_TRIAL_MINUTES } from '../services/trial';
+import { AI_MAX_FIXES_LIMIT, getAiSettings, normalizeApiKey } from '../services/aiConfig';
 
 const router = Router();
 
@@ -37,6 +38,10 @@ function readSettings() {
   const row = db
     .prepare('SELECT currency, company_name, logo_path, portal_banner, insert_coin_sound, coin_drop_sound, trial_enabled, trial_minutes, updated_at FROM system_settings WHERE id = 1')
     .get() as any;
+  // The responder's own reader owns those columns and the "is a key present"
+  // answer; the settings screen only displays them, so there is one place that
+  // decides what an empty or malformed value means.
+  const ai = getAiSettings();
   return {
     currency: row?.currency || 'PHP',
     company_name: row?.company_name || DEFAULT_COMPANY_NAME,
@@ -46,6 +51,16 @@ function readSettings() {
     coin_drop_sound: row?.coin_drop_sound || '',
     trial_enabled: Number(row?.trial_enabled ?? 1) === 1,
     trial_minutes: parseInt(String(row?.trial_minutes ?? ''), 10) || 15,
+    ai_support_enabled: ai.enabled,
+    ai_support_model: ai.model,
+    ai_support_language: ai.language,
+    ai_support_autofix: ai.autofix,
+    ai_support_max_fixes_per_hour: ai.maxFixesPerHour,
+    gemini_key_present: ai.keyPresent,
+    // Where the key came from and how it ends - never the key itself, so this
+    // response is safe to see in a screenshot, a log dump or a browser cache.
+    gemini_key_source: ai.keySource,
+    gemini_key_hint: ai.keyHint,
     updated_at: row?.updated_at || null,
   };
 }
@@ -197,6 +212,65 @@ router.put('/', (req: Request, res: Response) => {
       }
       updates.push('trial_minutes = ?');
       params.push(trialMinutes);
+    }
+
+    if (req.body?.ai_support_enabled !== undefined) {
+      updates.push('ai_support_enabled = ?');
+      params.push(req.body.ai_support_enabled ? 1 : 0);
+    }
+
+    if (req.body?.ai_support_autofix !== undefined) {
+      updates.push('ai_support_autofix = ?');
+      params.push(req.body.ai_support_autofix ? 1 : 0);
+    }
+
+    if (req.body?.ai_support_model !== undefined) {
+      // A model id, not free text: the value goes straight into a URL path.
+      const model = String(req.body.ai_support_model || '').trim();
+      if (!/^[A-Za-z0-9._\/-]{3,80}$/.test(model)) {
+        res.status(400).json({ error: 'Model must look like gemini-2.5-flash' });
+        return;
+      }
+      updates.push('ai_support_model = ?');
+      params.push(model);
+    }
+
+    if (req.body?.ai_support_language !== undefined) {
+      const language = String(req.body.ai_support_language || '').trim().toLowerCase();
+      if (!['auto', 'en', 'fil'].includes(language)) {
+        res.status(400).json({ error: 'Language must be auto, en or fil' });
+        return;
+      }
+      updates.push('ai_support_language = ?');
+      params.push(language);
+    }
+
+    if (req.body?.ai_support_max_fixes_per_hour !== undefined) {
+      const fixes = parseInt(String(req.body.ai_support_max_fixes_per_hour), 10);
+      if (!Number.isFinite(fixes) || fixes < 1 || fixes > AI_MAX_FIXES_LIMIT) {
+        res.status(400).json({ error: `Fix limit must be between 1 and ${AI_MAX_FIXES_LIMIT}` });
+        return;
+      }
+      updates.push('ai_support_max_fixes_per_hour = ?');
+      params.push(fixes);
+    }
+
+    // The model key, pasted on this screen instead of editing .env on the box.
+    // A blank field means "leave the stored key alone" (the form submits empty
+    // when nothing was typed); replacing it is explicit, and so is removing it.
+    if (req.body?.gemini_api_key_clear === true) {
+      updates.push("gemini_api_key = ''");
+    } else if (req.body?.gemini_api_key !== undefined) {
+      const raw = String(req.body.gemini_api_key ?? '').trim();
+      if (raw) {
+        const key = normalizeApiKey(raw);
+        if (!key) {
+          res.status(400).json({ error: 'That does not look like an API key - paste the whole key, without spaces, quotes or the "GEMINI_API_KEY=" part' });
+          return;
+        }
+        updates.push('gemini_api_key = ?');
+        params.push(key);
+      }
     }
 
     if (!updates.length) {

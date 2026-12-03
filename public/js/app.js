@@ -8601,7 +8601,7 @@ Then join your network:
     const content = document.getElementById('page-content');
     content.innerHTML = '<div class="empty-state"><p>Loading settings...</p></div>';
     const settings = await this.loadSystemSettings(true);
-    const tab = ['company', 'credentials'].includes(this._settingsTab) ? this._settingsTab : 'general';
+    const tab = ['company', 'credentials', 'ai'].includes(this._settingsTab) ? this._settingsTab : 'general';
 
     let username = '';
     if (tab === 'credentials') {
@@ -8617,19 +8617,21 @@ Then join your network:
       <div class="settings-tabs">
         <button class="settings-tab ${tab === 'general' ? 'active' : ''}" onclick="App.switchSettingsTab('general')">General</button>
         <button class="settings-tab ${tab === 'company' ? 'active' : ''}" onclick="App.switchSettingsTab('company')">Company</button>
+        <button class="settings-tab ${tab === 'ai' ? 'active' : ''}" onclick="App.switchSettingsTab('ai')">AI Support</button>
         <button class="settings-tab ${tab === 'credentials' ? 'active' : ''}" onclick="App.switchSettingsTab('credentials')">Admin Credential</button>
       </div>
-      ${tab === 'company' ? this.companySettingsHtml(settings) : tab === 'credentials' ? this.credentialsSettingsHtml(username) : this.generalSettingsHtml(settings)}
+      ${tab === 'company' ? this.companySettingsHtml(settings) : tab === 'ai' ? this.aiSettingsHtml(settings) : tab === 'credentials' ? this.credentialsSettingsHtml(username) : this.generalSettingsHtml(settings)}
     `;
 
     if (tab === 'company') {
       this._pendingLogoFile = null;
       this._pendingLogoRemoved = false;
     }
+    if (tab === 'ai') this.loadSupportKbEditor();
   },
 
   switchSettingsTab(tab) {
-    this._settingsTab = ['company', 'credentials'].includes(tab) ? tab : 'general';
+    this._settingsTab = ['company', 'credentials', 'ai'].includes(tab) ? tab : 'general';
     this.renderSystemSettings();
   },
 
@@ -8755,6 +8757,259 @@ Then join your network:
         </form>
       </div>
     `;
+  },
+
+  /*
+   * The responder's own settings page.
+   *
+   * Three things live here because they are decided together: the model key,
+   * what the assistant is allowed to do, and what it is allowed to know. The key
+   * is write-only - pasting a new one replaces it, and the page only ever shows
+   * which key is stored (its last four characters) and where it came from.
+   */
+  aiSettingsHtml(settings) {
+    const on = Number(settings.ai_support_enabled) === 1;
+    const autofix = Number(settings.ai_support_autofix) === 1;
+    const model = settings.ai_support_model || 'gemini-2.5-flash';
+    const language = settings.ai_support_language || 'auto';
+    const maxFixes = Number(settings.ai_support_max_fixes_per_hour) || 3;
+    const keyPresent = settings.gemini_key_present === true;
+    const keySource = settings.gemini_key_source || '';
+    const keyHint = settings.gemini_key_hint || '';
+    const keyState = !keyPresent
+      ? `<div class="ai-note warn">${uiIcon('alert-triangle')} No key saved yet. Paste one above and the responder can be switched on.</div>`
+      : keySource === 'env'
+        ? `<small style="display:block;color:var(--text-muted);margin:0 0 0.9rem">Using <code>${this.escapeHtml(keyHint)}</code> from <code>.env</code> on the server. A key pasted here is stored but not used until that line is removed.</small>`
+        : `<small style="display:block;color:var(--text-muted);margin:0 0 0.9rem">Key saved on this server: <code>${this.escapeHtml(keyHint)}</code>. Paste a new one any time to replace it - no restart needed.</small>`;
+    return `
+      <div class="card" style="max-width:820px;margin-bottom:1rem">
+        <div class="card-header">
+          <h3>${uiIcon('key')} Model API Key</h3>
+        </div>
+        <div style="padding:0.25rem 0 0">
+          <p class="pay-hint" style="margin-top:0">The responder talks to Google Gemini. Paste your API key here once - it is stored on this server only, never shown again in full, and never sent to the customer.</p>
+          <div class="form-group">
+            <label for="ai-api-key">Gemini API key</label>
+            <input type="password" id="ai-api-key" class="form-control" autocomplete="off" spellcheck="false"
+              placeholder="${keyPresent ? 'Paste a new key to replace the saved one' : 'Paste your key here (starts with AIza...)'}">
+          </div>
+          ${keyState}
+          <div class="ai-key-actions">
+            <button class="btn btn-primary btn-sm" onclick="App.saveApiKey()">${uiIcon('save')} Save key</button>
+            ${keyPresent && keySource === 'panel' ? `<button class="btn btn-outline btn-sm" onclick="App.clearApiKey()">Remove key</button>` : ''}
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="max-width:820px">
+        <div class="card-header">
+          <h3>${uiIcon('message')} AI Support Responder</h3>
+        </div>
+        <div style="padding:0.25rem 0 0">
+          <p class="pay-hint" style="margin-top:0">Answers customers in the portal chat. It only sees this device's connection facts and the help articles below, never how the system is built.</p>
+          <div class="form-group" style="display:flex;align-items:center;gap:0.5rem;margin-bottom:0.35rem">
+            <input type="checkbox" id="ai-support-enabled" ${on ? 'checked' : ''} ${keyPresent ? '' : 'disabled'}>
+            <label for="ai-support-enabled" style="margin:0">Let the responder answer portal chat</label>
+          </div>
+          <small style="display:block;color:var(--text-muted);margin:0 0 1rem">${keyPresent ? 'Off means every customer message waits for you, exactly as before.' : 'Save a key first - without one the responder cannot answer.'}</small>
+          <div class="form-group" style="display:flex;align-items:center;gap:0.5rem;margin-bottom:0.35rem">
+            <input type="checkbox" id="ai-support-autofix" ${autofix ? 'checked' : ''}>
+            <label for="ai-support-autofix" style="margin:0">Allow automatic fixes</label>
+          </div>
+          <small style="display:block;color:var(--text-muted);margin:0 0 1rem">Resume a paused session, re-send paid time, restore after roaming, reload the coin machine. Off means the responder only tells the customer what to press and every fix comes to you.</small>
+          <div class="form-group">
+            <label>Model</label>
+            <input id="ai-support-model" class="form-control" maxlength="80" value="${this.escapeHtml(model)}" placeholder="gemini-2.5-flash">
+          </div>
+          <div class="form-group">
+            <label>Reply language</label>
+            <select id="ai-support-language" class="form-control">
+              <option value="auto" ${language === 'auto' ? 'selected' : ''}>Match the customer (Tagalog / English)</option>
+              <option value="fil" ${language === 'fil' ? 'selected' : ''}>Always Tagalog or Taglish</option>
+              <option value="en" ${language === 'en' ? 'selected' : ''}>Always English</option>
+            </select>
+          </div>
+          <div class="form-group" style="display:flex;align-items:center;gap:0.5rem;margin-bottom:1.25rem">
+            <label for="ai-support-max-fixes" style="margin:0;white-space:nowrap">Automatic fixes per conversation per hour</label>
+            <input type="number" id="ai-support-max-fixes" class="form-control" style="max-width:110px" min="1" max="20" value="${maxFixes}">
+          </div>
+          <button class="btn btn-primary" onclick="App.saveAiSettings()">${uiIcon('save')} Save responder settings</button>
+        </div>
+      </div>
+
+      <div class="card" style="max-width:820px;margin-top:1rem">
+        <div class="card-header">
+          <h3>${uiIcon('file-text')} Help Articles</h3>
+          <button class="btn btn-outline btn-sm" onclick="App.editSupportKb(0)">${uiIcon('plus')} New article</button>
+        </div>
+        <p class="pay-hint" style="margin-top:0">Written as facts a staff member would say. The responder rephrases them in the customer's language, so keyword words in both Tagalog and English make them easy to find.</p>
+        <div id="support-kb-form"></div>
+        <div id="support-kb-list"><div class="pay-hint">Loading articles...</div></div>
+      </div>
+    `;
+  },
+
+  async saveAiSettings() {
+    const payload = {};
+    const enabled = document.getElementById('ai-support-enabled');
+    const autofix = document.getElementById('ai-support-autofix');
+    const model = document.getElementById('ai-support-model');
+    const language = document.getElementById('ai-support-language');
+    const maxFixes = document.getElementById('ai-support-max-fixes');
+    if (enabled) payload.ai_support_enabled = enabled.checked;
+    if (autofix) payload.ai_support_autofix = autofix.checked;
+    if (model) payload.ai_support_model = model.value.trim() || 'gemini-2.5-flash';
+    if (language) payload.ai_support_language = language.value;
+    if (maxFixes) payload.ai_support_max_fixes_per_hour = parseInt(maxFixes.value, 10);
+    if (maxFixes && (!Number.isFinite(payload.ai_support_max_fixes_per_hour)
+      || payload.ai_support_max_fixes_per_hour < 1 || payload.ai_support_max_fixes_per_hour > 20)) {
+      this.toast('Fixes per hour must be between 1 and 20', 'error');
+      return;
+    }
+    try {
+      this._systemSettings = await api.updateSystemSettings(payload);
+      this.toast('Responder settings saved', 'success');
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
+  },
+
+  /*
+   * The paste box. Sends only the key, so a half-edited form elsewhere on the
+   * page cannot be saved by accident, then redraws - the responder toggle that
+   * was disabled a moment ago becomes usable without a reload or a restart.
+   */
+  async saveApiKey() {
+    const field = document.getElementById('ai-api-key');
+    const key = field ? field.value.trim() : '';
+    if (!key) {
+      this.toast('Paste the key first', 'error');
+      return;
+    }
+    try {
+      await api.updateSystemSettings({ gemini_api_key: key });
+      this.toast('Key saved - you can switch the responder on now', 'success');
+      await this.renderSystemSettings();
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
+  },
+
+  async clearApiKey() {
+    if (!confirm('Remove the saved key? The responder stays silent until a new key is pasted.')) return;
+    try {
+      await api.updateSystemSettings({ gemini_api_key_clear: true });
+      this.toast('Key removed', 'success');
+      await this.renderSystemSettings();
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
+  },
+
+  _supportKb: [],
+
+  async loadSupportKbEditor() {
+    try {
+      this._supportKb = await api.getSupportKb();
+    } catch (err) {
+      this._supportKb = [];
+      this.toast('Could not load help articles: ' + err.message, 'error');
+    }
+    this.renderSupportKbList();
+  },
+
+  renderSupportKbList() {
+    const el = document.getElementById('support-kb-list');
+    if (!el) return;
+    const articles = this._supportKb || [];
+    if (!articles.length) {
+      el.innerHTML = '<div class="pay-hint">No articles yet. The responder will hand every question to you until one is added.</div>';
+      return;
+    }
+    el.innerHTML = articles.map((article) => `
+      <div class="kb-row ${article.enabled ? '' : 'off'}">
+        <div class="kb-row-main">
+          <div class="kb-row-title">
+            ${this.escapeHtml(article.title)}
+            ${article.enabled ? '' : '<span class="kb-pill">off</span>'}
+          </div>
+          <div class="kb-row-answer">${this.escapeHtml(article.answer)}</div>
+          <div class="kb-row-keys">${this.escapeHtml(article.keywords || '')}</div>
+        </div>
+        <div class="kb-row-actions">
+          <button class="btn btn-outline btn-sm" onclick="App.editSupportKb(${article.id})">${uiIcon('edit')} Edit</button>
+          <button class="btn btn-outline btn-sm" onclick="App.deleteSupportKbArticle(${article.id})">${uiIcon('trash')} Delete</button>
+        </div>
+      </div>`).join('');
+  },
+
+  editSupportKb(id) {
+    const el = document.getElementById('support-kb-form');
+    if (!el) return;
+    const article = (this._supportKb || []).find((a) => a.id === Number(id)) || {};
+    const enabled = article.enabled === undefined ? true : Number(article.enabled) === 1;
+    el.innerHTML = `
+      <div class="kb-form">
+        <input type="hidden" id="kb-id" value="${article.id || 0}">
+        <div class="form-group">
+          <label>Title</label>
+          <input id="kb-title" class="form-control" maxlength="120" value="${this.escapeHtml(article.title || '')}" placeholder="No internet after paying">
+        </div>
+        <div class="form-group">
+          <label>Customer words</label>
+          <input id="kb-keywords" class="form-control" value="${this.escapeHtml(article.keywords || '')}" placeholder="wala internet bayad hindi makaconnect">
+        </div>
+        <div class="form-group">
+          <label>Answer</label>
+          <textarea id="kb-answer" class="form-control" rows="4" placeholder="What staff would tell the customer.">${this.escapeHtml(article.answer || '')}</textarea>
+        </div>
+        <div class="form-group" style="display:flex;align-items:center;gap:0.5rem">
+          <input type="checkbox" id="kb-enabled" ${enabled ? 'checked' : ''}>
+          <label for="kb-enabled" style="margin:0">Use this article</label>
+        </div>
+        <div class="form-actions">
+          <button class="btn btn-primary btn-sm" onclick="App.saveSupportKbArticle()">${uiIcon('save')} Save article</button>
+          <button class="btn btn-outline btn-sm" onclick="App.closeSupportKbForm()">Cancel</button>
+        </div>
+      </div>`;
+  },
+
+  closeSupportKbForm() {
+    const el = document.getElementById('support-kb-form');
+    if (el) el.innerHTML = '';
+  },
+
+  async saveSupportKbArticle() {
+    const id = Number(document.getElementById('kb-id')?.value || 0);
+    const title = (document.getElementById('kb-title')?.value || '').trim();
+    const keywords = (document.getElementById('kb-keywords')?.value || '').trim();
+    const answer = (document.getElementById('kb-answer')?.value || '').trim();
+    const enabled = document.getElementById('kb-enabled')?.checked !== false;
+    if (!title || !answer) {
+      this.toast('Title and answer are required', 'error');
+      return;
+    }
+    try {
+      const payload = { title, keywords, answer, enabled, lang: 'auto' };
+      if (id) payload.id = id;
+      await api.saveSupportKb(payload);
+      this.closeSupportKbForm();
+      await this.loadSupportKbEditor();
+      this.toast('Article saved', 'success');
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
+  },
+
+  async deleteSupportKbArticle(id) {
+    if (!confirm('Delete this help article?')) return;
+    try {
+      await api.deleteSupportKb(id);
+      await this.loadSupportKbEditor();
+      this.toast('Article deleted', 'success');
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
   },
 
   updateCompanyPreview() {
@@ -13594,6 +13849,11 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     this._chatThreads = threads || [];
     this._chatSignature = '';
 
+    // Whether the responder is switched on decides whether an "AI" chip means
+    // anything, so the chat page reads that policy once per render.
+    const chatSettings = await this.loadSystemSettings();
+    this._aiSupportOn = Number(chatSettings.ai_support_enabled) === 1;
+
     content.innerHTML = `
       <div class="chat-layout">
         <div class="card chat-threads-card">
@@ -13635,6 +13895,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
         <div class="chat-thread-main">
           <div class="chat-thread-top">
             <span class="chat-thread-name">${this.escapeHtml(this.chatThreadLabel(t))}</span>
+            ${this.chatAiChip(t)}
             <span class="chat-thread-time">${this.chatTime(t.last_message_at || t.created_at, true)}</span>
           </div>
           <div class="chat-thread-sub">${this.escapeHtml(t.router_name || (t.router_id ? `Router #${t.router_id}` : 'No router'))}</div>
@@ -13649,6 +13910,27 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     const mac = thread.mac || '';
     if (mac.indexOf('ip:') === 0) return mac.slice(3);
     return mac || `Thread #${thread.id}`;
+  },
+
+  // Three states matter to the admin, and nothing else: the responder is
+  // answering, it has stepped aside but nobody has taken over yet (that is the
+  // one that needs a human), or a human owns the thread.
+  chatAiState(thread) {
+    if (!thread) return 'off';
+    if (Number(thread.ai_enabled) !== 1) return 'off';
+    const state = String(thread.ai_state || 'bot');
+    if (state === 'paused') return 'handoff';
+    if (state === 'human') return 'off';
+    return 'on';
+  },
+
+  chatAiChip(thread) {
+    const state = this.chatAiState(thread);
+    if (state === 'handoff') {
+      return `<span class="ai-chip handoff" title="${this.escapeHtml(thread.ai_summary || 'The responder handed this chat to staff')}">Needs you</span>`;
+    }
+    if (state === 'on') return this._aiSupportOn ? '<span class="ai-chip on">AI</span>' : '';
+    return '<span class="ai-chip off">Human</span>';
   },
 
   // Where the customer physically sits: the sub-vendo serving their VLAN/DHCP
@@ -13688,6 +13970,11 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
 
     const convo = document.getElementById('chat-convo');
     if (!convo) return;
+    const aiState = this.chatAiState(thread);
+    const aiToggleLabel = aiState === 'on' ? 'AI: answering' : aiState === 'handoff' ? 'AI: handed over' : 'AI: off';
+    const aiToggleHint = aiState === 'on'
+      ? 'Take this chat from the responder'
+      : 'Let the responder answer this chat again';
     convo.innerHTML = `
       <div class="chat-convo-head">
         <div class="chat-convo-title">
@@ -13696,9 +13983,11 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
             <h3>${this.escapeHtml(this.chatThreadLabel(thread))}</h3>
             <span>${this.escapeHtml(thread.router_name || (thread.router_id ? `Router #${thread.router_id}` : 'No router'))}</span>
             <span class="chat-net-line">${this.escapeHtml(this.chatNetworkLabel(thread))}</span>
+            ${aiState === 'handoff' && thread.ai_summary ? `<span class="chat-ai-summary">${uiIcon('alert-triangle')} ${this.escapeHtml(thread.ai_summary)}</span>` : ''}
           </div>
         </div>
         <div class="chat-convo-actions">
+          <button class="btn btn-outline btn-sm ai-toggle ${aiState}" title="${aiToggleHint}" onclick="App.toggleChatAi(${thread.id})">${aiToggleLabel}</button>
           <button class="btn btn-outline btn-sm" onclick="App.deleteChatThread(${thread.id})">${uiIcon('trash')} Delete</button>
         </div>
       </div>
@@ -13733,7 +14022,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
 
     try {
       const res = await api.getChatMessages(threadId);
-      this.paintChatMessages(res.messages || []);
+      this.paintChatMessages(res.messages || [], res.actions || []);
       const local = (this._chatThreads || []).find((t) => t.id === threadId);
       if (local) local.unread_admin = 0;
       this.renderChatThreadList();
@@ -13744,7 +14033,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     }
   },
 
-  paintChatMessages(messages) {
+  paintChatMessages(messages, actions) {
     const body = document.getElementById('chat-convo-body');
     if (!body) return;
     if (!messages.length) {
@@ -13753,18 +14042,72 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
       return;
     }
     this._chatSignature = `${messages.length}:${messages[messages.length - 1].id}`;
-    body.innerHTML = messages.map((m) => {
+    body.innerHTML = this.chatActionStrip(actions) + messages.map((m) => {
+      const isBot = m.sender === 'bot';
       const out = m.sender === 'admin';
       const content = m.image_path
         ? `<a href="${this.escapeHtml(m.image_path)}" target="_blank" rel="noopener"><img src="${this.escapeHtml(m.image_path)}" alt="Chat image"></a>`
         : this.escapeHtml(m.body);
+      const meta = this.parseChatMeta(m.meta);
+      const actionLine = meta.action
+        ? `<div class="chat-action-line">${uiIcon('tool')} ${this.escapeHtml(this.chatActionLabel(meta.action))}</div>`
+        : '';
       return `
-        <div class="chat-row ${out ? 'out' : 'in'}">
-          <div class="chat-bubble">${content}</div>
-          <div class="chat-time">${out ? 'You' : 'User'} · ${this.chatTime(m.created_at, true)}</div>
+        <div class="chat-row ${out ? 'out' : 'in'}${isBot ? ' bot' : ''}">
+          <div class="chat-bubble">${content}${actionLine}</div>
+          <div class="chat-time">${isBot ? 'AI assistant' : out ? 'You' : 'User'} · ${this.chatTime(m.created_at, true)}</div>
         </div>`;
     }).join('');
     body.scrollTop = body.scrollHeight;
+  },
+
+  parseChatMeta(raw) {
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  },
+
+  // What the assistant actually did to this account. It is shown above the
+  // conversation so the admin can see at a glance whether a fix already ran.
+  chatActionStrip(actions) {
+    if (!actions || !actions.length) return '';
+    const items = actions.slice(0, 4).map((a) => `
+      <span class="chat-action-pill ${a.ok ? 'ok' : 'fail'}" title="${this.escapeHtml(a.detail || '')}">${this.escapeHtml(this.chatActionLabel(a.action))}</span>`).join('');
+    return `<div class="chat-ai-audit"><span class="chat-ai-audit-label">AI actions</span>${items}</div>`;
+  },
+
+  chatActionLabel(action) {
+    switch (action) {
+      case 'resume_session': return 'Resumed session';
+      case 'resync_session': return 'Re-sent paid time';
+      case 'rebind_roam': return 'Restored after roam';
+      case 'repair_vendo_link': return 'Reloaded coin machine';
+      case 'device_status': return 'Checked device';
+      case 'escalate_to_admin': return 'Handed to staff';
+      case 'escalate': return 'Handed to staff';
+      default: return String(action || '').replace(/_/g, ' ');
+    }
+  },
+
+  async toggleChatAi(threadId) {
+    const thread = (this._chatThreads || []).find((t) => t.id === threadId);
+    if (!thread) return;
+    const turnOn = this.chatAiState(thread) !== 'on';
+    try {
+      await api.setChatThreadAi(threadId, turnOn);
+      thread.ai_enabled = turnOn ? 1 : 0;
+      thread.ai_state = turnOn ? 'bot' : 'human';
+      thread.ai_summary = '';
+      this.renderChatThreadList();
+      await this.selectChatThread(threadId, true);
+      this.toast(turnOn ? 'The responder will answer this chat' : 'This chat is yours now', 'success');
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
   },
 
   async refreshChat() {
@@ -13776,7 +14119,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
         const res = await api.getChatMessages(this._chatActiveId);
         const messages = res.messages || [];
         const signature = messages.length ? `${messages.length}:${messages[messages.length - 1].id}` : '0';
-        if (signature !== this._chatSignature) this.paintChatMessages(messages);
+        if (signature !== this._chatSignature) this.paintChatMessages(messages, res.actions || []);
         const local = (this._chatThreads || []).find((t) => t.id === this._chatActiveId);
         if (local) local.unread_admin = 0;
         // The network line can change while the customer roams, so keep the
@@ -13808,7 +14151,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
         textarea.style.height = 'auto';
       }
       const res = await api.getChatMessages(this._chatActiveId);
-      this.paintChatMessages(res.messages || []);
+      this.paintChatMessages(res.messages || [], res.actions || []);
       await this.refreshChat();
     } catch (err) {
       this.toast('Failed to send: ' + err.message, 'error');

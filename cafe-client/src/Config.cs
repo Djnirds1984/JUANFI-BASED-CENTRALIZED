@@ -22,7 +22,7 @@ namespace JuanFiCafe
         public const string LegacyAppName = "JuanFiCafe";
         public const string ProductName = "AirCoins Cafe Client";
         public const string ExecutableName = "Aircoins_cafeclient.exe";
-        public const string Version = "1.3.0";
+        public const string Version = "1.3.1";
 
         static string dir;
         static string file;

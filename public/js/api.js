@@ -793,6 +793,17 @@ class ApiClient {
   async markChatRead(threadId) { return this.post(`/chat/threads/${threadId}/read`); }
   async deleteChatThread(threadId) { return this.delete(`/chat/threads/${threadId}`); }
   async getChatUnread() { return this.get('/chat/unread'); }
+  // Hand the thread to the responder, or take it back to a human.
+  async setChatThreadAi(threadId, on) { return this.post(`/chat/threads/${threadId}/ai`, { on }); }
+
+  // --- Support responder help articles ---
+  async getSupportKb() { return this.get('/support-kb'); }
+  async saveSupportKb(article) {
+    return article.id
+      ? this.put(`/support-kb/${article.id}`, article)
+      : this.post('/support-kb', article);
+  }
+  async deleteSupportKb(id) { return this.delete(`/support-kb/${id}`); }
 
   async uploadChatImage(threadId, blob) {
     const headers = { 'Content-Type': 'image/jpeg' };

@@ -44,6 +44,9 @@ namespace JuanFiCafe
 
         // Coin
         readonly ComboBox ports = new ComboBox();
+        readonly ComboBox coinSource = new ComboBox();
+        readonly ComboBox coinPin = new ComboBox();
+        readonly ComboBox coinEdge = new ComboBox();
         readonly NumericUpDown baud = new NumericUpDown();
         readonly NumericUpDown coinValue = new NumericUpDown();
         readonly TextBox coinPulse = new TextBox();
@@ -386,26 +389,56 @@ namespace JuanFiCafe
             AddField(page, "Pesos per pulse", coinValue, 106, Config.GetInt("CoinValue", 1), 1, 100);
             AddField(page, "Ignore repeats within (ms)", debounce, 140, Config.GetInt("CoinDebounceMs", 80), 0, 2000);
 
-            page.Controls.Add(Make("Pulse byte (any, \\r, \\n or 0-255)", face, Dim, 16, 180, 300, 22));
-            coinPulse.SetBounds(264, 178, 140, 26);
+            // Where the coin pulse comes from. A USB adapter sends a byte per coin;
+            // the motherboard's own COM port has no data bytes in a pulse wire, only
+            // the modem control pins, so those are offered by name and pin number.
+            page.Controls.Add(Make("How a coin arrives", face, Dim, 16, 180, 240, 22));
+            coinSource.SetBounds(264, 178, 280, 26);
+            coinSource.DropDownStyle = ComboBoxStyle.DropDownList;
+            coinSource.Items.AddRange(new object[] { "USB serial (adapter, NodeMCU)", "COM port pin (motherboard)" });
+            coinSource.Font = face;
+            page.Controls.Add(coinSource);
+
+            page.Controls.Add(Make("Pulse pin (ground is pin 5)", face, Dim, 16, 210, 240, 22));
+            coinPin.SetBounds(264, 208, 230, 26);
+            coinPin.DropDownStyle = ComboBoxStyle.DropDownList;
+            coinPin.Items.AddRange(new object[] { "DSR - pin 6", "CTS - pin 8", "DCD - pin 1", "RI - pin 9" });
+            coinPin.Font = face;
+            page.Controls.Add(coinPin);
+
+            page.Controls.Add(Make("Which edge is a coin", face, Dim, 16, 240, 240, 22));
+            coinEdge.SetBounds(264, 238, 230, 26);
+            coinEdge.DropDownStyle = ComboBoxStyle.DropDownList;
+            coinEdge.Items.AddRange(new object[] { "falling (pulse pulls low)", "rising", "either" });
+            coinEdge.Font = face;
+            page.Controls.Add(coinEdge);
+
+            page.Controls.Add(Make("Pulse byte 1-255 (data mode)", face, Dim, 16, 270, 240, 22));
+            coinPulse.SetBounds(264, 268, 140, 26);
             coinPulse.Font = face;
             page.Controls.Add(coinPulse);
 
-            coinTest.SetBounds(24, 216, 150, 34);
+            coinTest.SetBounds(24, 302, 150, 32);
             coinTest.FlatStyle = FlatStyle.Flat;
             coinTest.ForeColor = Color.White;
             coinTest.BackColor = Color.FromArgb(36, 46, 70);
             coinTest.Click += delegate { ToggleTest(); };
             page.Controls.Add(coinTest);
 
-            coinLive.SetBounds(24, 258, 580, 90);
-            coinLive.Font = new Font("Segoe UI", 9.5f);
+            // A USB adapter and a NodeMCU both send one byte per coin, so the
+            // byte to match is the number the board's page shows; a motherboard
+            // pin has no data at all, only the line level.
+            Label coinHint = Make("USB serial: put the byte the adapter or NodeMCU sends into Pulse byte. " +
+                                  "COM port pin: the pulse wire sits on the chosen pin and the live line shows it. " +
+                                  "Save, then Test - a coin must move the counter.",
+                                  new Font("Segoe UI", 8.5f), Dim, 184, 298, 430, 44);
+            coinHint.AutoSize = false;
+            page.Controls.Add(coinHint);
+
+            coinLive.SetBounds(24, 348, 580, 54);
+            coinLive.Font = new Font("Segoe UI", 9f);
             coinLive.ForeColor = Dim;
             page.Controls.Add(coinLive);
-
-            page.Controls.Add(Make("The acceptor must send one byte per coin. Save, then Test: the counter moves and a peso figure appears. " +
-                                   "Standalone mode turns the pulses into minutes at the Rates tab's per-peso price; connected mode sends each pulse to the panel.",
-                                   new Font("Segoe UI", 8.5f), Dim, 16, 300, 596, 60));
         }
 
         // --------------------------------------------------------------- rates
@@ -594,6 +627,9 @@ namespace JuanFiCafe
             baud.Value = Clamp(baud, Config.GetInt("CoinBaud", 9600));
             coinValue.Value = Clamp(coinValue, (int)Config.CoinValue);
             coinPulse.Text = Config.Get("CoinPulse", "any");
+            coinSource.SelectedIndex = CoinSerial.PinMode ? 1 : 0;
+            coinPin.SelectedIndex = PinIndex(Config.Get("CoinPin", CoinSerial.PinDsr));
+            coinEdge.SelectedIndex = EdgeIndex(Config.Get("CoinEdge", "fall"));
             debounce.Value = Clamp(debounce, Config.GetInt("CoinDebounceMs", 80));
 
             rates.Text = Config.Get("Rates", "").Replace("|", Environment.NewLine);
@@ -609,6 +645,51 @@ namespace JuanFiCafe
 
             RefreshInfo();
             PreviewRates();
+        }
+
+        static int PinIndex(string pin)
+        {
+            pin = (pin ?? "").Trim().ToLowerInvariant();
+            if (pin == CoinSerial.PinCts) return 1;
+            if (pin == CoinSerial.PinDcd) return 2;
+            if (pin == CoinSerial.PinRi) return 3;
+            return 0;
+        }
+
+        static string PinCode(int index)
+        {
+            if (index == 1) return CoinSerial.PinCts;
+            if (index == 2) return CoinSerial.PinDcd;
+            if (index == 3) return CoinSerial.PinRi;
+            return CoinSerial.PinDsr;
+        }
+
+        static int EdgeIndex(string edge)
+        {
+            edge = (edge ?? "").Trim().ToLowerInvariant();
+            if (edge == "rise") return 1;
+            if (edge == "both") return 2;
+            return 0;
+        }
+
+        static string EdgeCode(int index)
+        {
+            if (index == 1) return "rise";
+            if (index == 2) return "both";
+            return "fall";
+        }
+
+        /// Writes what the Coin tab is showing into config, so Save and Test agree.
+        void StoreCoinSettings()
+        {
+            Config.Set("CoinPort", ports.Text.Trim());
+            Config.Set("CoinBaud", ((int)baud.Value).ToString(CultureInfo.InvariantCulture));
+            Config.Set("CoinValue", ((int)coinValue.Value).ToString(CultureInfo.InvariantCulture));
+            Config.Set("CoinPulse", coinPulse.Text.Trim());
+            Config.Set("CoinDebounceMs", ((int)debounce.Value).ToString(CultureInfo.InvariantCulture));
+            Config.Set("CoinSource", coinSource.SelectedIndex == 1 ? "pin" : "byte");
+            Config.Set("CoinPin", PinCode(coinPin.SelectedIndex));
+            Config.Set("CoinEdge", EdgeCode(coinEdge.SelectedIndex));
         }
 
         static decimal Clamp(NumericUpDown box, int value)
@@ -771,14 +852,14 @@ namespace JuanFiCafe
             }
             // Test the port in the boxes, not the saved one: a technician is
             // proving a wire, and should not have to save a half-finished setup.
-            Config.Set("CoinPort", ports.Text.Trim());
-            Config.Set("CoinBaud", ((int)baud.Value).ToString(CultureInfo.InvariantCulture));
-            Config.Set("CoinPulse", coinPulse.Text.Trim());
-            Config.Set("CoinDebounceMs", ((int)debounce.Value).ToString(CultureInfo.InvariantCulture));
+            StoreCoinSettings();
             CoinSerial.ResetTestCounter();
             CoinSerial.Start();
             coinTest.Text = "Stop test";
-            probe.Text = "Listening for coins on " + ports.Text + " - drop one in.";
+            probe.Text = CoinSerial.PinMode
+                ? "Listening on " + ports.Text + " " + CoinSerial.PinLabel(CoinSerial.Pin()) +
+                  " - a coin (or shorting the wire to pin 5) must move the counter."
+                : "Listening for coins on " + ports.Text + " - drop one in.";
             probe.ForeColor = Accent;
         }
 
@@ -822,11 +903,7 @@ namespace JuanFiCafe
             Config.Set("LockOnStart", lockOnStart.Checked ? "1" : "0");
             Config.Set("AdminHotkey", hotkey.Text.Trim());
 
-            Config.Set("CoinPort", ports.Text.Trim());
-            Config.Set("CoinBaud", ((int)baud.Value).ToString(CultureInfo.InvariantCulture));
-            Config.Set("CoinValue", ((int)coinValue.Value).ToString(CultureInfo.InvariantCulture));
-            Config.Set("CoinPulse", coinPulse.Text.Trim());
-            Config.Set("CoinDebounceMs", ((int)debounce.Value).ToString(CultureInfo.InvariantCulture));
+            StoreCoinSettings();
 
             Config.Set("Rates", RateBook.Format(CurrentRates()));
             Config.Set("ShopName", shopName.Text.Trim());

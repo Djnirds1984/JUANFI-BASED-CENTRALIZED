@@ -4,18 +4,19 @@ import { vendoForClient } from './vendoRoster';
 import { findDevice, firmwareTypeOf } from './deviceRegistry';
 import { getSettings, getStatus, statusIsOnline, queueCommand } from './aircoins';
 import { restoreSession, mikrotikTimeToSeconds } from './deviceSessions';
-import {
-  liveConnectionFor, pausedBalance, resolvePortalIdentity, resyncSession, resumePausedSession,
-} from './portalSession';
+import { liveConnectionFor, pausedBalance, resolvePortalIdentity, resyncSession, resumePausedSession } from './portalSession';
+import { claimUnassignedCredit } from './coinClaim';
 
 /*
  * What the responder is allowed to DO, as opposed to say.
  *
- * The list is deliberately tiny and every entry is money-free and time-free:
- * nothing here grants minutes, loads a wallet, redeems a voucher, re-arms a
- * free trial, or changes a setting. A customer's paid time can only be fixed
- * back to what it already was - never increased - so a chatbot can never be
- * talked into free internet.
+ * The list is deliberately tiny, and every entry restores only what the
+ * customer already paid for: a paused session is resumed, the paid time is
+ * re-sent to the router, a roamed session is rebound, the vendo is asked to
+ * reload its settings. Nothing here can mint minutes from nowhere - not even
+ * the coin claim, which needs an unassigned row the machine itself wrote, at
+ * the customer's own machine, inside a fifteen-minute window, and can spend
+ * that row only once.
  *
  * Each tool also states its own preconditions and re-checks them against the
  * database at call time. The model's arguments are advisory: it can say
@@ -28,6 +29,12 @@ export interface SupportFacts {
   routerConnected: boolean;
   /** Full MAC, admin-side only; prompts and replies carry the masked form. */
   mac: string;
+  /**
+   * The MAC the customer's own money is read by: the thread's MAC, or - for a
+   * thread that only ever knew the lease - the device the router saw on it.
+   * Same rule as the ledger: only this customer's rows are ever read.
+   */
+  ledgerMac: string;
   macMasked: string;
   clientIp: string;
   vendo: { name: string; ip: string; confident: boolean; value: string } | null;
@@ -103,7 +110,9 @@ export interface ToolContext {
   autofix: boolean;
 }
 
-const FIX_ACTIONS = ['resume_session', 'resync_session', 'rebind_roam', 'repair_vendo_link'];
+const FIX_ACTIONS = [
+  'resume_session', 'resync_session', 'rebind_roam', 'repair_vendo_link', 'claim_coin_credit',
+];
 
 /** The Gemini function declarations: name, description, and empty args only. */
 export const TOOL_DECLARATIONS = [
@@ -115,6 +124,11 @@ export const TOOL_DECLARATIONS = [
   {
     name: 'customer_history',
     description: 'Read this customer\'s own records: how many coins they have inserted, how much time they bought with coins, vouchers and GCash, how many times they visited, and their wallet balance when their device is signed in. Use it when they ask about their own totals or past purchases.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'wallet_status',
+    description: 'Read the wallet of the customer you are talking to: balance, the last top-ups and time purchases, and whether a coin top-up is still waiting to be counted. Only works when this device is signed in to a wallet, because a balance belongs to the account - never guess or reveal a balance otherwise.',
     parameters: { type: 'OBJECT', properties: {} },
   },
   {
@@ -135,6 +149,11 @@ export const TOOL_DECLARATIONS = [
   {
     name: 'repair_vendo_link',
     description: 'Ask the coin machine on the customer network to reload its settings when INSERT COIN is not responding.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'claim_coin_credit',
+    description: 'Credit coins the machine on this customer\'s own network took with nobody to credit. Use it when the customer says their coins went in but no time was added: it looks at that machine\'s ledger for an unclaimed credit from the last few minutes and moves it to this device. Never use it for a voucher, an online payment or a wallet top-up.',
     parameters: { type: 'OBJECT', properties: {} },
   },
   {
@@ -295,6 +314,101 @@ function loadSupportHistory(db: any, routerId: number, macNoColons: string, thre
 }
 
 /**
+ * The wallet of the device in this chat, if it is signed in to one.
+ *
+ * A balance is somebody's money, so this reads only the account this device is
+ * signed in on (`wallet_devices`). A phone that never signed in gets
+ * `signedIn: false` and the assistant is told to explain how the wallet works
+ * instead of quoting a number.
+ */
+export interface WalletSnapshot {
+  signedIn: boolean;
+  balance: number;
+  lastTopupAt: string | null;
+  pending: { coins: number; status: string; since: string } | null;
+  recent: Array<{ kind: string; amount: number; minutes: number; at: string; device: string }>;
+  coinValue: number;
+  minTopup: number;
+  minConvert: number;
+}
+
+function loadWalletSnapshot(db: any, macNoColons: string): WalletSnapshot {
+  const snapshot: WalletSnapshot = {
+    signedIn: false, balance: 0, lastTopupAt: null, pending: null, recent: [],
+    coinValue: 1, minTopup: 1, minConvert: 1,
+  };
+  if (!macNoColons) return snapshot;
+
+  const one = (sql: string, ...args: any[]): any => {
+    try {
+      return db.prepare(sql).get(...args) || null;
+    } catch {
+      return null;
+    }
+  };
+  const many = (sql: string, ...args: any[]): any[] => {
+    try {
+      return db.prepare(sql).all(...args) as any[];
+    } catch {
+      return [];
+    }
+  };
+
+  const account = one(
+    `SELECT a.id, a.balance_centavos, a.updated_at
+     FROM wallet_devices d JOIN wallet_accounts a ON a.id = d.account_id
+     WHERE REPLACE(REPLACE(UPPER(d.mac), ':', ''), '-', '') = ? AND a.status = 'active'
+     LIMIT 1`,
+    macNoColons,
+  );
+  if (!account) return snapshot;
+
+  snapshot.signedIn = true;
+  snapshot.balance = Math.round(Number(account.balance_centavos || 0)) / 100;
+
+  const settings = one(
+    'SELECT coin_value_centavos, min_topup_centavos, min_convert_centavos FROM wallet_settings WHERE id = 1',
+  );
+  if (settings) {
+    snapshot.coinValue = Math.round(Number(settings.coin_value_centavos || 0)) / 100;
+    snapshot.minTopup = Math.round(Number(settings.min_topup_centavos || 0)) / 100;
+    snapshot.minConvert = Math.round(Number(settings.min_convert_centavos || 0)) / 100;
+  }
+
+  const rows = many(
+    `SELECT kind, amount_centavos, minutes, device_name, created_at
+     FROM wallet_transactions WHERE account_id = ? ORDER BY id DESC LIMIT 5`,
+    account.id,
+  );
+  snapshot.recent = rows.map((row) => ({
+    kind: String(row.kind || ''),
+    amount: Math.round(Number(row.amount_centavos || 0)) / 100,
+    minutes: Math.round(Number(row.minutes || 0)),
+    at: String(row.created_at || '').slice(0, 10),
+    device: String(row.device_name || '').slice(0, 40),
+  }));
+  const topup = rows.find((row) => String(row.kind || '') === 'topup');
+  snapshot.lastTopupAt = topup ? String(topup.created_at || '') : null;
+
+  // A top-up still waiting for the machine to settle is the usual reason a
+  // customer says their coins "did not go in".
+  const pending = one(
+    `SELECT coins, status, created_at FROM wallet_topup_sessions
+     WHERE account_id = ? AND status IN ('open', 'settled') ORDER BY id DESC LIMIT 1`,
+    account.id,
+  );
+  if (pending) {
+    snapshot.pending = {
+      coins: Math.round(Number(pending.coins || 0)),
+      status: String(pending.status || ''),
+      since: String(pending.created_at || ''),
+    };
+  }
+
+  return snapshot;
+}
+
+/**
  * Everything the model (and the admin's audit trail) may know about this one
  * device. Built fresh on every turn: a session that expired while the customer
  * was typing must not be described as live.
@@ -370,6 +484,7 @@ export async function buildSupportFacts(thread: any): Promise<SupportFacts> {
     routerName: String(routerRow?.name || `router ${routerId}`),
     routerConnected: mikroTikService.isConnected(routerId),
     mac,
+    ledgerMac: historyMac,
     macMasked: maskMac(mac),
     clientIp,
     vendo,
@@ -529,6 +644,37 @@ export async function runTool(name: string, args: any, ctx: ToolContext): Promis
       });
     }
 
+    case 'wallet_status': {
+      const wallet = loadWalletSnapshot(db, facts.ledgerMac);
+      if (!wallet.signedIn) {
+        return record({
+          ok: false,
+          spoken: 'This device is not signed in to a wallet, so there is no balance to read. Explain how the wallet works and how to sign in; never quote a balance.',
+          error: 'not-signed-in',
+        });
+      }
+      const pending = wallet.pending
+        ? ` A top-up of ${wallet.pending.coins} coin(s) is still ${wallet.pending.status} since ${wallet.pending.since}.`
+        : '';
+      return record({
+        ok: true,
+        spoken: `Wallet balance ${wallet.balance} ${facts.currency}, last top-up ${dateOnly(wallet.lastTopupAt) || 'none'}.${pending}`,
+        data: {
+          signed_in: true,
+          balance: wallet.balance,
+          currency: facts.currency,
+          last_topup_date: dateOnly(wallet.lastTopupAt),
+          pending_topup: wallet.pending
+            ? { coins: wallet.pending.coins, status: wallet.pending.status, since: wallet.pending.since }
+            : null,
+          recent_transactions: wallet.recent,
+          coin_value: wallet.coinValue,
+          min_topup: wallet.minTopup,
+          min_convert: wallet.minConvert,
+        },
+      });
+    }
+
     case 'resume_session': {
       if (!facts.account.paused) {
         return record({ ok: false, spoken: 'The session is not paused, so there is nothing to resume.', error: 'not-paused' });
@@ -602,6 +748,90 @@ export async function runTool(name: string, args: any, ctx: ToolContext): Promis
       }
       queueCommand(facts.coins.deviceId, 'sync');
       return record({ ok: true, spoken: 'Asked the coin machine to reload its settings.' });
+    }
+
+    case 'claim_coin_credit': {
+      // The one action that can add time, so it carries the hardest
+      // preconditions: the coins must already be in the ledger as money the
+      // machine took with nobody to credit, the machine must be the one this
+      // customer's own network owns, and the row must still be unclaimed.
+      if (!facts.coins) {
+        return record({
+          ok: false,
+          spoken: facts.vendo
+            ? 'The machine on this network is not managed by the panel, so its coin ledger cannot be read. Hand this to staff.'
+            : 'No coin machine is mapped to this network, so there is no unassigned coin credit to look for. Hand this to staff.',
+          error: 'no-managed-vendo',
+        });
+      }
+      const targetMac = /^[0-9A-F]{12}$/.test(facts.ledgerMac)
+        ? facts.ledgerMac
+        : String(facts.mac || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+      if (targetMac.length !== 12) {
+        return record({
+          ok: false,
+          spoken: 'This chat is not tied to a device MAC, so time cannot be credited to it. Hand this to staff.',
+          error: 'no-device',
+        });
+      }
+      const claim = await claimUnassignedCredit({
+        deviceId: facts.coins.deviceId,
+        macNoColon: targetMac,
+        threadId: Number(thread.id),
+      });
+      if (claim.status === 'claimed') {
+        return record({
+          ok: true,
+          spoken: `Credited the unassigned coin sale taken ${claim.minutesAgo ?? 0} min ago to this device: `
+            + `${claim.coins} coin(s), ${claim.minutes} minutes added, ${Math.round(claim.remainingSeconds / 60)} minutes left now.`,
+          data: {
+            credited: true,
+            coins: claim.coins,
+            minutes_added: claim.minutes,
+            remaining_minutes: Math.round(claim.remainingSeconds / 60),
+            credit_age_minutes: claim.minutesAgo,
+            also_unclaimed_at_that_machine: claim.moreUnclaimed,
+          },
+        });
+      }
+      if (claim.status === 'already-claimed') {
+        return record({
+          ok: false,
+          spoken: `That unassigned credit was already claimed ${claim.minutesAgo ?? 0} min ago`
+            + `${claim.minutes ? ` (${claim.minutes} minutes)` : ''}, so it must not be credited again.`
+            + ' Tell the customer it has already been claimed and that staff will check the machine.',
+          error: 'already-claimed',
+          data: { minutes_claimed: claim.minutes },
+        });
+      }
+      if (claim.status === 'already-credited') {
+        return record({
+          ok: false,
+          spoken: `This device already received its own coin credit at that machine ${claim.minutesAgo ?? 0} min ago`
+            + `${claim.minutes ? ` (${claim.minutes} minutes)` : ''}. Nothing is missing for it - explain that credit and ask them to press RESUME.`,
+          error: 'already-credited',
+          data: { own_credit_minutes: claim.minutes },
+        });
+      }
+      if (claim.status === 'no-rate') {
+        return record({
+          ok: false,
+          spoken: `An unassigned credit of ${claim.coins} coin(s) is waiting at that machine, but no rate covers that amount, so it cannot be turned into time automatically. Hand it to staff.`,
+          error: 'no-rate',
+        });
+      }
+      if (claim.status === 'none') {
+        return record({
+          ok: false,
+          spoken: 'No unassigned coin credit was found at that machine in the last 15 minutes. Hand this to staff so they can check the coin box counter.',
+          error: 'no-credit',
+        });
+      }
+      return record({
+        ok: false,
+        spoken: `The coin credit could not be checked (${claim.error || claim.status}). Hand this to staff.`,
+        error: claim.status === 'no-device' ? 'no-device' : 'claim-failed',
+      });
     }
 
     case 'escalate_to_admin': {

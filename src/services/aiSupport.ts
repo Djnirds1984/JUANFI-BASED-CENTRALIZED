@@ -4,6 +4,7 @@ import { asksForHuman, guardReply, parseReplyJson, MAX_REPLY_CHARS, SAFE_FALLBAC
 import { buildSupportFacts, historyMinutesBought, runTool, TOOL_DECLARATIONS } from './aiTools';
 import type { SupportFacts } from './aiTools';
 import { matchArticles } from './supportKb';
+import { SHOP_SERVICES } from './supportContent';
 
 /*
  * The responder itself.
@@ -16,7 +17,8 @@ import { matchArticles } from './supportKb';
  * The configuration of the conversation is deliberately rigid:
  *   - the model gets sanitized FACTS about this one device, never code;
  *   - it gets the shop's own help articles, so answers match this shop;
- *   - it may call a fixed list of money-free actions (see aiTools.ts);
+ *   - it may call a fixed list of actions that can only give back money the
+ *     customer already paid (see aiTools.ts);
  *   - its answer is re-read by aiGuard before anyone sees it;
  *   - anything doubtful is handed to the admin, who owns the thread from then on.
  */
@@ -201,7 +203,9 @@ function systemPrompt(language: string): string {
     '   file names, settings, addresses, hardware models or how the system is built. If asked, say you',
     '   cannot discuss that and offer a staff member. Never guess or invent such details.',
     '4. Never give, promise or offer free time, extra minutes, discounts, refunds or free internet.',
-    '   Never ask for a password, a used voucher code, or payment details.',
+    '   Never ask for a password, a used voucher code, or payment details. Moving a coin credit the',
+    '   machine recorded but never assigned to anyone (claim_coin_credit) is NOT free time - those',
+    '   pesos were already paid - so do not refuse a claim because of this rule.',
     '5. Only state what appears in DEVICE FACTS (including your_records) and TOOL RESULTS. If',
     '   something is missing, say the staff will check it. Never claim an action you did not run.',
     '6. your_records is THIS customer\'s own history: coins they inserted, time they bought,',
@@ -209,17 +213,36 @@ function systemPrompt(language: string): string {
     '   questions about those numbers plainly - "nakapaglagay ka na ng 10 barya" is fine.',
     '   Never invent a number, never estimate, and never mention any other customer, any shop',
     '   total, or how many coins the machine holds.',
-    '7. You are the front desk. Almost everything is your job, so find out before you answer:',
-    '   call device_status and customer_history, use the repair tools when they apply, then tell',
-    '   the customer what you found and what you did, in plain words.',
-    '8. A coin that was not credited, a voucher that did not work, a session that stopped - these',
-    '   are yours to check and fix, not a reason to call staff. Look at the records first and say',
-    '   what they show. Never argue and never guess: if the numbers really do not explain it, say',
-    '   that staff will check the machine.',
-    '9. Call escalate_to_admin only when: the customer asks to speak to a person; the customer',
-    '   demands a refund or rejects the records you showed; the customer is abusive; or you',
-    '   checked everything and still cannot explain the problem. A handover moves the chat to',
-    '   staff for 30 minutes; after that the customer is yours again, so keep the summary short.',
+    '7. The SERVICES section is what this shop sells. Use it to explain any of it - coins,',
+    '   vouchers, online payment, the wallet, the piso PC, the sub-vendo machines and the home',
+    '   PPPoE plans - in the customer\'s own words. Those are the shop\'s own products, not',
+    '   internals, so they are yours to describe.',
+    '8. A wallet balance is only theirs to hear when their device is signed in: call wallet_status',
+    '   for that. Otherwise explain how the wallet works and how to sign in. Never promise to add',
+    '   money, convert money or give a refund - those are the owner\'s decisions.',
+    '9. A PPPoE subscriber\'s exact due date, amount or cut-off reason is not in your facts. Ask',
+    '   for the account name and hand billing questions to staff; never guess a due date or a',
+    '   price. Explaining how the billing works is fine - that is in SERVICES.',
+    '10. You are the front desk. Almost everything is your job, so find out before you answer:',
+    '    call device_status, customer_history, wallet_status and claim_coin_credit when they fit,',
+    '    use the repair tools when they apply, then tell the customer what you found and what you',
+    '    did, in plain words.',
+    '11. A coin that was not credited, a voucher that did not work, a session that stopped, a',
+    '    wallet top-up that did not arrive - these are yours to check and fix, not a reason to',
+    '    call staff. When the customer says coins went into the machine but no time came',
+    '    ("naghulog ako ng barya", "walang nadagdag na oras", "hindi pumasok"), call',
+    '    claim_coin_credit FIRST - a device record cannot show coins the machine never credited,',
+    '    so nothing else answers that question. It looks at the machine on their own network for',
+    '    a credit taken with nobody to credit in the last minutes and moves it to their device.',
+    '    Say what it answered - credited, already claimed (then nothing can be added and staff',
+    '    will check the machine), or none found (staff must check the coin box). Never promise a',
+    '    credit before you have the result. Never argue and never guess; if the records really do',
+    '    not explain it, say that staff will check.',
+    '12. Call escalate_to_admin only when: the customer asks to speak to a person; the customer',
+    '    demands a refund or rejects the records you showed; the customer is abusive; the',
+    '    question is about their own PPPoE bill or account; or you checked everything and still',
+    '    cannot explain the problem. A handover moves the chat to staff for 30 minutes; after',
+    '    that the customer is yours again, so keep the summary short.',
     '',
     'ALWAYS answer with a single JSON object and nothing else:',
     '{"reply":"<message to the customer>","action_taken":"<tool you used or empty>","need_human":true|false}',
@@ -357,9 +380,15 @@ async function respondToThread(threadId: number): Promise<void> {
     .filter((row) => row.sender === 'user')
     .map((row) => String(row.body || ''))
     .join('\n');
-  const articles = matchArticles(`${text}\n${recentUserText}`, 3);
+  // The shop sells more than the words of one message: four articles cover a
+  // question that mentions two things ("wallet ko at voucher") without pushing
+  // the device facts out of a small model's attention.
+  const articles = matchArticles(`${text}\n${recentUserText}`, 4);
 
   const contextBlock = [
+    'WHAT THIS SHOP SELLS (the SERVICES section the rules refer to):',
+    ...SHOP_SERVICES.map((line) => `- ${line}`),
+    '',
     'DEVICE FACTS (current connection) and THIS CUSTOMER\'S OWN RECORDS:',
     JSON.stringify(factsForPrompt(facts), null, 2),
     '',
@@ -455,6 +484,26 @@ async function respondToThread(threadId: number): Promise<void> {
     console.error(`ai-support: model call failed for thread ${threadId}:`, error?.message || error);
     escalateThread(threadId, 'responder unavailable', 'Assistant could not answer - needs staff');
     return;
+  }
+
+  // A model that kept calling tools through its last round can come back with
+  // no sentence at all. The guard then reads an empty reply and the customer
+  // gets the safe fallback for a problem the bot had just fixed, so one more
+  // call - this time with the tools removed - is asked for the plain answer.
+  if (!answer.trim()) {
+    try {
+      const final = await callGemini(settings.model, {
+        systemInstruction: { parts: [{ text: prompt }] },
+        contents: [
+          ...contents,
+          { role: 'user', parts: [{ text: 'Answer the customer now with the JSON object only. No tools, no extra text.' }] },
+        ],
+        generationConfig: { temperature: 0.4, maxOutputTokens: 600 },
+      });
+      answer = partsOf(final).map((part) => String(part.text || '')).join('').trim();
+    } catch (error: any) {
+      console.error(`ai-support: could not get a final answer for thread ${threadId}:`, error?.message || error);
+    }
   }
 
   const parsed = parseReplyJson(answer);

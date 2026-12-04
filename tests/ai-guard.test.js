@@ -51,6 +51,18 @@ test('secret names and key shapes are refused', () => {
   assert.equal(guardReply('the key is AIzaSyA1234567890abcdefg').reason, 'api-key');
 });
 
+test('a literal password is refused but a password question is answered', () => {
+  assert.equal(guardReply('the password is admin0519').reason, 'credentials');
+  assert.equal(guardReply('PPPoE password: secret123').reason, 'credentials');
+
+  // "I forgot my password" is a normal customer question, so the answer that
+  // points at the portal must survive the guard instead of handing the chat to
+  // staff with a canned sentence.
+  const normal = guardReply('Your password is the one you chose on the portal. If it is lost, staff will verify the account first.');
+  assert.equal(normal.ok, true);
+  assert.match(normal.text, /verify the account/);
+});
+
 test('only the customer own address may appear', () => {
   const own = guardReply('Nakikita ko po na 10.0.200.57 ang device ninyo.', { customerIp: '10.0.200.57' });
   assert.equal(own.ok, true);

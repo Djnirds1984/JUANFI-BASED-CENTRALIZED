@@ -266,6 +266,15 @@ export async function creditAirCoinsTime(
     batchMinutes?: number;
     /** The slot's transaction id; every batch of one feed shares it. */
     txnId?: string;
+    /**
+     * An unassigned row this credit is paying for. The row already exists - the
+     * machine took the coins with nobody to credit - so it is moved onto this
+     * device inside the credit's transaction instead of a new sale being
+     * written: the same pesos stay one row, and the update is what stops a
+     * second chat from claiming them too.
+     */
+    claimSaleId?: number;
+    claimThreadId?: number;
   },
 ): Promise<AirCoinsSaleResult> {
   const coins = Math.max(0, Math.floor(Number(credit.coins) || 0));
@@ -273,6 +282,8 @@ export async function creditAirCoinsTime(
   const txnId = String(credit.txnId || '');
   const batchCoins = Math.max(0, Math.floor(Number(credit.batchCoins) || 0));
   const batchMinutes = Math.max(0, Math.floor(Number(credit.batchMinutes) || 0));
+  const claimSaleId = Math.max(0, Math.floor(Number(credit.claimSaleId) || 0));
+  const claimThreadId = Math.max(0, Math.floor(Number(credit.claimThreadId) || 0));
   const base: AirCoinsSaleResult = {
     status: 'ok',
     coins,
@@ -307,8 +318,24 @@ export async function creditAirCoinsTime(
   try {
     const authMode = routerRow.auth_mode || 'api';
     const hybridLocalUsers = Number(routerRow.radius_local_users) === 1;
-    const { expiryAt, hadRemaining, accountUsername } = db.transaction(() =>
-      creditMacAccount(db, routerId, macNoColon, base.minutes, authMode))();
+    const { expiryAt, hadRemaining, accountUsername } = db.transaction(() => {
+      if (claimSaleId > 0) {
+        // Reserve the row first, in the same transaction as the credit: either
+        // the claim is won and the time lands, or nothing happens at all. A
+        // second complaint answering at the same moment reaches 0 changes here
+        // and must not be paid. `claim-taken` rolls the whole transaction back.
+        const claimed = db.prepare(
+          `UPDATE aircoins_sales
+              SET mac = ?, minutes = ?, status = 'ok',
+                  error = 'Claimed from an unassigned coin sale',
+                  claimed_at = datetime('now'), claimed_mac = ?, claim_thread_id = ?,
+                  batch_minutes = MAX(batch_minutes, ?)
+            WHERE id = ? AND status = 'unassigned' AND claimed_at = ''`
+        ).run(macNoColon, base.minutes, macNoColon, claimThreadId, base.minutes, claimSaleId);
+        if (Number(claimed.changes) !== 1) throw new Error('claim-taken');
+      }
+      return creditMacAccount(db, routerId, macNoColon, base.minutes, authMode);
+    })();
 
     bindMacToken(routerId, macNoColon, accountUsername, expiryAt);
     await propagateTimeToRouter({
@@ -322,10 +349,14 @@ export async function creditAirCoinsTime(
       Math.floor((new Date(expiryAt.replace(' ', 'T') + 'Z').getTime() - Date.now()) / 1000)
     );
     recordRedeem(deviceId, coins, base.minutes);
-    recordSale({
-      deviceId, routerId, mac: macNoColon, coins, minutes: base.minutes, status: 'ok',
-      sessionId, batchCoins, batchMinutes, txnId,
-    });
+    // A claimed row already exists and was moved forward above; writing the
+    // sale again would count the same pesos twice in the report.
+    if (claimSaleId <= 0) {
+      recordSale({
+        deviceId, routerId, mac: macNoColon, coins, minutes: base.minutes, status: 'ok',
+        sessionId, batchCoins, batchMinutes, txnId,
+      });
+    }
     console.log(`aircoins: vendo ${deviceId} took ${coins} -> ${base.minutes}min for ${macNoColon} (router ${routerId})`);
     return {
       ...base,
@@ -335,8 +366,17 @@ export async function creditAirCoinsTime(
       remainingSeconds,
     };
   } catch (error: any) {
+    // Losing the race for the row is not a machine fault: no time was credited,
+    // so it is reported to the caller and nothing is written to the vendo's
+    // status. The coins stay where they were, unclaimed.
+    if (String(error.message) === 'claim-taken') {
+      console.log(`aircoins: claim on sale ${claimSaleId} was already taken`);
+      return { ...base, status: 'error', error: 'claim-taken' };
+    }
     recordRedeem(deviceId, coins, 0, error.message);
-    recordSale({ deviceId, routerId, mac: macNoColon, coins, minutes: 0, status: 'error', error: error.message, sessionId, txnId });
+    if (claimSaleId <= 0) {
+      recordSale({ deviceId, routerId, mac: macNoColon, coins, minutes: 0, status: 'error', error: error.message, sessionId, txnId });
+    }
     console.error('AirCoins redeem error:', error);
     return { ...base, status: 'error', error: error.message };
   }

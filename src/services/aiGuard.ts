@@ -51,8 +51,16 @@ const BLOCKED_PATTERNS: Array<{ re: RegExp; reason: string }> = [
   { re: /AIza[0-9A-Za-z_-]{10,}/, reason: 'api-key' },
   { re: /\b(ssh|scp|systemctl|journalctl|nginx|mikrotik|routeros|radius|api key|backend|source code|database|schema|sqlite)\b/i, reason: 'internals' },
   { re: /\b(panel settings|admin panel|\/admin|node process|dist\/server)\b/i, reason: 'internals' },
-  { re: /\b(password|credentials?)\s*(is|are|:|=)\s*\S+/i, reason: 'credentials' },
-  { re: /\b(password|pin|voucher code)\b.*\b(root|admin)\b/i, reason: 'credentials' },
+  // A secret is only a leak when a value follows it. "Your password is the one
+  // you chose on the portal" is ordinary support talk, and the responder has to
+  // be able to say it when a customer asks about their PPPoE or wallet password,
+  // so the determiners and prepositions that start a normal sentence are let
+  // through while any literal-looking value is still refused.
+  {
+    re: /\b(password|passcode|pin|credentials?)\b\s*(?:is|are|:|=)\s*(?!(?:the|your|his|her|their|its|one|a|an|same|reset|set|chosen|given|on|in|from|at|not|never|usually|always)\b)\S+/i,
+    reason: 'credentials',
+  },
+  { re: /\b(root|admin)\s+(password|passcode|pin)\b/i, reason: 'credentials' },
 ];
 
 const IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;

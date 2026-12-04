@@ -2,6 +2,9 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 import { config } from './config';
+// The help articles and the service catalogue are customer-facing prose, so they
+// live beside the responder that reads them rather than in the schema file.
+import { SUPPORT_KB_SEED } from './services/supportContent';
 
 const dbDir = path.dirname(config.dbPath);
 if (!fs.existsSync(dbDir)) {
@@ -63,67 +66,6 @@ function mergeBatchedCoinSales(database: Database.Database): void {
     console.error('AirCoins sale fold failed:', error.message);
   }
 }
-
-/*
- * The help articles the support responder starts with.
- *
- * They are written as facts a staff member would state, not as a script: the
- * responder rephrases them in the customer's own language. The keyword column
- * is what makes them findable, so it carries the Tagalog/Taglish words a
- * customer actually types ("wala", "bayad", "hulog") next to the English ones.
- * Each title is unique, so the seed runs once and an edited article survives
- * every restart.
- */
-const SUPPORT_KB_SEED: Array<{ title: string; keywords: string; answer: string; lang: string }> = [
-  {
-    title: 'No internet after paying',
-    keywords: 'internet connect connection paid bayad wala hindi makaconnect browse load page',
-    answer: 'Ask the customer to open the shop WiFi again and press CONNECT on the portal. If the portal already shows time left, have them tap RESUME. If the time left shows zero, the paid time was used up and a new load is needed.',
-    lang: 'auto',
-  },
-  {
-    title: 'Session paused automatically',
-    keywords: 'pause paused nakatigil nawala oras stop freeze resume',
-    answer: 'A session pauses by itself when the phone drops off the WiFi, so the paid time is not wasted. Opening the portal again and pressing RESUME brings the time back.',
-    lang: 'auto',
-  },
-  {
-    title: 'Time disappeared after moving to another access point',
-    keywords: 'time disappeared nawala oras lipat roam another ssid transfer moved',
-    answer: 'When the phone moves to another WiFi access point in the shop the session has to be restored to the new connection. The portal restores it by itself on the next refresh; if it does not, staff can re-send the time to the router.',
-    lang: 'auto',
-  },
-  {
-    title: 'Coin was inserted but not counted',
-    keywords: 'coin coins barya piso hulog slot not counted hindi pumasok bayad machine',
-    answer: 'Coins are counted by the machine the customer is standing next to. If a coin did not register, the customer should not drop more coins; staff will check the machine counter and credit what was dropped.',
-    lang: 'auto',
-  },
-  {
-    title: 'INSERT COIN says busy or offline',
-    keywords: 'insert coin busy offline machine vendo slot not working unavailable error',
-    answer: 'INSERT COIN is busy while another customer is still using that machine slot, and offline when the machine has stopped reporting. Waiting for the slot to clear, or moving to another machine on the same network, usually fixes it.',
-    lang: 'auto',
-  },
-  {
-    title: 'Free trial already used today',
-    keywords: 'trial free libre try subok used na gamit one per day',
-    answer: 'The free trial is one per device per day. A second request on the same device or the same connection is refused until the next day, and a voucher is the way to continue today.',
-    lang: 'auto',
-  },
-  {
-    title: 'Connection is slow',
-    keywords: 'slow mabagal lag buffering video streaming speed',
-    answer: 'Speed depends on the plan the customer bought and on how many devices are connected at once. Disconnecting unused phones and moving closer to the access point usually helps; if it stays slow, staff will check the network.',
-    lang: 'auto',
-  },
-  {
-    title: 'Still on the login page after paying',
-    keywords: 'login page stuck portal redirect captive cannot open wifi sign in',
-    answer: 'The phone keeps showing the login page when it is still holding the old WiFi session. Turning the WiFi off and on, or opening the portal again, refreshes it; the panel still has the paid time and it is not lost.',
-    lang: 'auto',
-  },
-];
 
 export function initializeDatabase(): void {
   db.exec(`
@@ -444,6 +386,12 @@ export function initializeDatabase(): void {
       batch_coins INTEGER NOT NULL DEFAULT 0,
       batch_minutes INTEGER NOT NULL DEFAULT 0,
       txn_id TEXT NOT NULL DEFAULT '',
+      -- The moment an unassigned row was moved onto a customer's device, by
+      -- whom, and from which chat. A row with claimed_at set is spent: the
+      -- claim is the reservation, so the same coins can never be paid twice.
+      claimed_at TEXT NOT NULL DEFAULT '',
+      claimed_mac TEXT NOT NULL DEFAULT '',
+      claim_thread_id INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -958,6 +906,15 @@ export function initializeDatabase(): void {
   }
   if (saleCols.length && !saleCols.some((c: any) => c.name === 'txn_id')) {
     db.exec("ALTER TABLE aircoins_sales ADD COLUMN txn_id TEXT NOT NULL DEFAULT ''");
+  }
+  if (saleCols.length && !saleCols.some((c: any) => c.name === 'claimed_at')) {
+    db.exec("ALTER TABLE aircoins_sales ADD COLUMN claimed_at TEXT NOT NULL DEFAULT ''");
+  }
+  if (saleCols.length && !saleCols.some((c: any) => c.name === 'claimed_mac')) {
+    db.exec("ALTER TABLE aircoins_sales ADD COLUMN claimed_mac TEXT NOT NULL DEFAULT ''");
+  }
+  if (saleCols.length && !saleCols.some((c: any) => c.name === 'claim_thread_id')) {
+    db.exec('ALTER TABLE aircoins_sales ADD COLUMN claim_thread_id INTEGER NOT NULL DEFAULT 0');
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_aircoins_sales_session ON aircoins_sales(session_id)');
   mergeBatchedCoinSales(db);

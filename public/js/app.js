@@ -122,7 +122,7 @@ const App = {
   showDashboard() {
     document.getElementById('login-screen').classList.remove('active');
     document.getElementById('dashboard-screen').classList.add('active');
-    this.loadSystemSettings();
+    this.loadSystemSettings().catch(() => {});
     this.startChatNotifications();
     this.navigate('overview');
   },
@@ -5253,7 +5253,7 @@ const App = {
   },
 
   async loadRadiusProfiles(container) {
-    await this.loadSystemSettings();
+    await this.loadSystemSettings().catch(() => ({}));
     const profiles = await api.getRadiusProfiles(this.selectedRouterId);
 
     const fmtBps = (bps) => {
@@ -8551,10 +8551,13 @@ Then join your network:
         this.systemCurrency = this._systemSettings.currency || 'PHP';
         return this._systemSettings;
       })
-      .catch(() => {
-        this._systemSettings = { currency: 'PHP' };
-        this.systemCurrency = 'PHP';
-        return this._systemSettings;
+      // A failed read must never be dressed up as an empty settings row: the AI
+      // tab would then show "No key saved yet" and disable the responder, which
+      // reads as "the key was deleted" when the server is only restarting. Keep
+      // the last good answer; with nothing cached, let the caller say what broke.
+      .catch((error) => {
+        if (this._systemSettings) return this._systemSettings;
+        throw error;
       })
       .finally(() => { this._systemSettingsPromise = null; });
     return this._systemSettingsPromise;
@@ -8600,7 +8603,16 @@ Then join your network:
   async renderSystemSettings() {
     const content = document.getElementById('page-content');
     content.innerHTML = '<div class="empty-state"><p>Loading settings...</p></div>';
-    const settings = await this.loadSystemSettings(true);
+    let settings;
+    try {
+      settings = await this.loadSystemSettings(true);
+    } catch (err) {
+      // Showing half a form (and "no key saved") on a failed read is how a
+      // restarting server looked like a lost key. Say so and offer a retry.
+      content.innerHTML = `<div class="empty-state"><p>Could not load settings: ${this.escapeHtml(err.message)}</p>`
+        + '<button class="btn btn-outline btn-sm" onclick="App.renderSystemSettings()">Try again</button></div>';
+      return;
+    }
     const tab = ['company', 'credentials', 'ai'].includes(this._settingsTab) ? this._settingsTab : 'general';
 
     let username = '';
@@ -13851,8 +13863,8 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
 
     // Whether the responder is switched on decides whether an "AI" chip means
     // anything, so the chat page reads that policy once per render.
-    const chatSettings = await this.loadSystemSettings();
-    this._aiSupportOn = Number(chatSettings.ai_support_enabled) === 1;
+    const chatSettings = await this.loadSystemSettings().catch(() => ({}));
+    this._aiSupportOn = chatSettings.ai_support_enabled === true || Number(chatSettings.ai_support_enabled) === 1;
 
     content.innerHTML = `
       <div class="chat-layout">

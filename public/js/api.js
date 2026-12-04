@@ -43,10 +43,31 @@ class ApiClient {
       throw new Error('Unauthorized');
     }
 
-    const data = await response.json();
+    // nginx sits in front of the panel and answers with an HTML error page
+    // when the app is restarting (502/504) or when a path does not exist.
+    // Feeding that page to json() is what produced the useless message
+    // "Unexpected token '<', \"<!DOCTYPE ..." - worse, the caller saw a
+    // failed read as an empty answer, so a lost setting looked deleted.
+    // Name the status and the path instead, and never pass off an error page
+    // as an empty result.
+    const raw = await response.text();
+    let data = null;
+    if (raw) {
+      try { data = JSON.parse(raw); } catch { data = null; }
+    }
+
+    if (data === null) {
+      if (response.ok && !raw) return {};
+      const hint = response.status === 502 || response.status === 504
+        ? 'the panel server is restarting - wait a few seconds and try again'
+        : response.status === 404
+          ? 'this panel version does not offer that action - reload the page'
+          : 'the server did not answer with JSON';
+      throw new Error(`${method} ${path} failed: HTTP ${response.status} - ${hint}`);
+    }
 
     if (!response.ok) {
-      throw new Error(data.error || 'Request failed');
+      throw new Error(data.error || `HTTP ${response.status} on ${method} ${path}`);
     }
 
     return data;

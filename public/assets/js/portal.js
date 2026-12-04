@@ -194,6 +194,16 @@ function setupEventListeners() {
 		isExtendMode = true;
 		insertBtnAction();
 	});
+	// Voucher top-up on an already running session. Guarded: portal.html is
+	// admin-editable and an older copy may not carry this block yet.
+	var voucherConnectedEl = document.getElementById('voucherInputConnected');
+	var voucherConnectedBtn = document.getElementById('voucherApplyBtnConnected');
+	if (voucherConnectedEl && voucherConnectedBtn) {
+		voucherConnectedBtn.addEventListener('click', function() { applyVoucherConnected(); });
+		voucherConnectedEl.addEventListener('keypress', function(e) {
+			if (e.key === 'Enter') applyVoucherConnected();
+		});
+	}
 	document.getElementById('connectedPromoRateBtn').addEventListener('click', function() { showModal('promoModal'); loadPromoRates(); });
 	document.getElementById('pauseTimeBtn').addEventListener('click', function() {
 		if (isPaused) doResume(); else doPause();
@@ -1108,6 +1118,49 @@ function redeemVoucher(code) {
 			alert('Voucher: ' + ((res.d && res.d.error) || 'could not be redeemed'));
 		}
 	}).catch(function() {
+		alert('Voucher redemption failed. Please try again.');
+	});
+}
+
+// A device that still has time can redeem a voucher too: the code is credited
+// onto the same MAC account, so the minutes stack on top of what is left. No
+// re-login happens here - the panel extends the live session in place (CoA on
+// RADIUS routers, refreshed local user on API routers).
+function applyVoucherConnected() {
+	var input = document.getElementById('voucherInputConnected');
+	var btn = document.getElementById('voucherApplyBtnConnected');
+	if (!input || !btn) return;
+	var code = input.value.trim();
+	if (!code) { alert('Please enter voucher code'); return; }
+	if (code.replace(/[^0-9a-fA-F]/g, '').toUpperCase() === macVoucherCode()) {
+		alert('That is this device\'s own code - enter the code printed on the voucher.');
+		return;
+	}
+	btn.disabled = true;
+	btn.textContent = 'REDEEMING...';
+	fetch('/api/vouchers/redeem', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ mac: mac, code: code, routerId: routerId }),
+	}).then(function(r) {
+		return r.json().then(function(d) { return { ok: r.ok, d: d }; });
+	}).then(function(res) {
+		btn.disabled = false;
+		btn.textContent = 'REDEEM VOUCHER';
+		if (!(res.ok && res.d && res.d.success)) {
+			alert('Voucher: ' + ((res.d && res.d.error) || 'could not be redeemed'));
+			return;
+		}
+		input.value = '';
+		showConnectedState(res.d.remainingSeconds);
+		setTimeout(function() { syncSessionTime(); }, 2500);
+		setTimeout(function() { syncSessionTime(); }, 8000);
+		var mins = Number(res.d.minutes) || 0;
+		alert((mins ? mins + ' minute' + (mins === 1 ? '' : 's') + ' added. ' : 'Voucher redeemed. ')
+			+ 'New time left: ' + secondsToDhms(res.d.remainingSeconds));
+	}).catch(function() {
+		btn.disabled = false;
+		btn.textContent = 'REDEEM VOUCHER';
 		alert('Voucher redemption failed. Please try again.');
 	});
 }

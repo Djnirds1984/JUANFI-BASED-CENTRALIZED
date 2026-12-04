@@ -4,7 +4,7 @@ import { getDb } from '../database';
 import { mikroTikService } from '../services/mikrotik';
 import { authMiddleware } from '../middleware/auth';
 import {
-  creditMacAccount, bindMacToken, secondsToUptimeLimit, propagateTimeToRouter,
+  creditMacAccount, bindMacToken, propagateTimeToRouter,
 } from '../services/timeCredit';
 import { attachVoucherUsedBy, recordVoucherUse } from '../services/voucherUsage';
 
@@ -118,6 +118,7 @@ router.post('/redeem', async (req: Request, res: Response) => {
     return;
   }
   const authMode = routerRow.auth_mode || 'api';
+  const hybridLocalUsers = Number(routerRow.radius_local_users) === 1;
 
   const voucher = db.prepare('SELECT * FROM vouchers WHERE router_id = ? AND UPPER(code) = ?')
     .get(routerId, codeClean) as any;
@@ -142,7 +143,7 @@ router.post('/redeem', async (req: Request, res: Response) => {
   try {
     // Mark-used + credit in ONE transaction: any failure rolls back both, so
     // the voucher is never lost nor double-spent.
-    const { expiryAt, accountUsername } = db.transaction(() => {
+    const { expiryAt, hadRemaining, accountUsername } = db.transaction(() => {
       const marked = db.prepare(
         `UPDATE vouchers SET is_used = 1, used_at = datetime('now') WHERE id = ? AND is_used = 0`
       ).run(voucher.id);
@@ -163,35 +164,37 @@ router.post('/redeem', async (req: Request, res: Response) => {
 
     bindMacToken(routerId, macNoColon, accountUsername, expiryAt);
 
-    // API mode only: the router needs a LOCAL MAC user for the CHAP login.
-    // RADIUS mode authenticates the MAC account directly (no local user).
+    // Same propagation as a coin insert / wallet purchase. A device that is
+    // ALREADY online when it redeems must see the added minutes on its running
+    // session (CoA in RADIUS mode, refreshed local user in API mode), otherwise
+    // the router cuts it off at the old deadline while the panel shows the new
+    // one. Redeeming with time left is exactly a top-up, so it propagates the
+    // same way instead of keeping a second, poorer copy of this logic here.
+    await propagateTimeToRouter({
+      db,
+      routerId,
+      macNoColon,
+      authMode,
+      hybridLocalUsers,
+      isExtend: hadRemaining,
+      expiryAt,
+      hadRemaining,
+      accountUsername,
+      logTag: 'voucher-redeem',
+    });
+
+    // API / hybrid mode only: the voucher's own local user must not stay
+    // usable now that its minutes belong to the MAC account. (Pure RADIUS
+    // mode never writes local users - propagate auto-purges them instead.)
     if (authMode !== 'radius' && mikroTikService.isConnected(routerId)) {
       try {
         const routerUsers = await mikroTikService.getHotspotUsers(routerId);
-        const normalize = (v: any) => String(v || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
-        const existingOnRouter = routerUsers.find((u: any) =>
-          normalize(u.name) === macNoColon || normalize(u.name) === accountUsername);
-        const msLeft = new Date(expiryAt.replace(' ', 'T') + 'Z').getTime() - Date.now();
-        const limit = secondsToUptimeLimit(Math.max(60, Math.floor(msLeft / 1000)));
-        if (!existingOnRouter) {
-          await mikroTikService.createHotspotUser(routerId, {
-            username: accountUsername, password: '', profile: 'default',
-            uptimeLimit: limit, comment: 'Voucher-redeem MAC user',
-          });
-        } else {
-          await mikroTikService.resetHotspotUserCounters(routerId, String(existingOnRouter.name));
-          await mikroTikService.setUserUptimeLimit(routerId, String(existingOnRouter.name), limit);
-          if (existingOnRouter['.id']) {
-            try { await mikroTikService.enableHotspotUser(routerId, existingOnRouter['.id']); } catch {}
-          }
-        }
-        // Remove the voucher's local user so the code cannot login directly.
         const voucherOnRouter = routerUsers.find((u: any) => u.name === voucher.username);
         if (voucherOnRouter && voucherOnRouter['.id']) {
           try { await mikroTikService.removeHotspotUser(routerId, voucherOnRouter['.id']); } catch {}
         }
       } catch (mtErr: any) {
-        console.error(`redeem: router push failed for ${macNoColon}:`, mtErr.message);
+        console.error(`redeem: voucher user cleanup failed for ${macNoColon}:`, mtErr.message);
       }
     }
 
@@ -200,7 +203,9 @@ router.post('/redeem', async (req: Request, res: Response) => {
       Math.floor((new Date(expiryAt.replace(' ', 'T') + 'Z').getTime() - Date.now()) / 1000)
     );
     console.log(`redeem: voucher ${codeClean} -> ${accountUsername} (+${minutes}min, remaining ${remainingSeconds}s) router=${routerId}`);
-    res.json({ success: true, remainingSeconds, username: accountUsername });
+    // `minutes` lets the portal tell the customer what was just added on top
+    // of the time they already had.
+    res.json({ success: true, remainingSeconds, minutes, extended: hadRemaining, username: accountUsername });
   } catch (err: any) {
     res.status(err.status || 500).json({ error: err.message });
   }

@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { getDb } from '../database';
 import { config } from '../config';
 import { recordVoucherUse } from './voucherUsage';
+import { hasLots, rebuildAccountTime } from './timeLots';
 
 const RADIUS_CODES = {
   ACCESS_REQUEST: 1,
@@ -453,6 +454,22 @@ function authenticateUser(routerId: number, username: string, callingMac?: strin
     }
 
     console.log(`[RADIUS-auth] User lookup result:`, user ? `Found id=${user.id}, disabled=${user.disabled}` : 'NOT FOUND');
+
+    // ONE PURCHASE AT A TIME: a queued purchase starts only when the running one
+    // is done, so re-derive the account's wall clock from its ledger before
+    // judging expiry. Without this a customer whose first purchase was used up
+    // would be handed the expired grace instead of the purchase still waiting
+    // for its turn. Accounts without a ledger (plain voucher logins, operator
+    // created users) keep the expiry they already carry.
+    if (user) {
+      try {
+        if (hasLots(db, routerId, user.username)) {
+          user.expiry_at = rebuildAccountTime(db, routerId, user.username).expiryAt;
+        }
+      } catch (err) {
+        console.error('[RADIUS] ledger rebuild failed:', (err as Error).message);
+      }
+    }
 
     if (user) {
       // Expired account: accept ONCE for a short grace so the device can connect

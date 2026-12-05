@@ -576,9 +576,12 @@ const App = {
       // the tiles blank.
       const stats = summary.stats || {
         onlineUsers: 0,
-        sales: { total: 0, today: 0, vouchers: 0, gcash: 0, coins: 0 },
-        traffic: { sessions: 0, download: 0, upload: 0 },
+        sales: { total: 0, today: 0, todayVouchers: 0, todayGcash: 0, todayCoins: 0 },
+        live: { downBps: 0, upBps: 0, devices: 0 },
       };
+      // Live aggregate speed: the router's own per-device rates, summed by the
+      // panel from the rows its 5s sync keeps fresh.
+      const live = stats.live || { downBps: 0, upBps: 0, devices: 0 };
 
       // The coin machines' tally. The panel counts it (heartbeats for AirCoins,
       // a short probe for a JuanFi box) and caches it, so the two-second tick
@@ -705,17 +708,15 @@ const App = {
           <div class="stat-card">
             <div class="stat-label">Total Sales</div>
             <div class="stat-value" data-stat="sales-total">${this.formatMoney(stats.sales.total)}</div>
-            <div class="stat-sub" data-stat="sales-sub">${this.formatMoney(stats.sales.today)} today · ${this.formatMoney(stats.sales.vouchers)} vouchers · ${this.formatMoney(stats.sales.gcash)} GCash · ${this.formatMoney(stats.sales.coins)} coins</div>
+            <div class="stat-sub" data-stat="sales-sub">${this.salesBreakdown(stats.sales)}</div>
           </div>
           <div class="stat-card">
-            <div class="stat-label">Total Download</div>
-            <div class="stat-value" data-stat="download">${this.formatBytes(stats.traffic.download)}</div>
-            <div class="stat-sub" data-stat="download-sub">across ${stats.traffic.sessions} session${stats.traffic.sessions === 1 ? '' : 's'}</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">Total Upload</div>
-            <div class="stat-value" data-stat="upload">${this.formatBytes(stats.traffic.upload)}</div>
-            <div class="stat-sub" data-stat="upload-sub">across ${stats.traffic.sessions} session${stats.traffic.sessions === 1 ? '' : 's'}</div>
+            <div class="stat-label">Live Total Speed</div>
+            <div class="stat-speed">
+              <div class="stat-speed-row down"><span class="stat-speed-arrow">&darr;</span><span data-stat="live-down">${this.formatRate(live.downBps)}</span></div>
+              <div class="stat-speed-row up"><span class="stat-speed-arrow">&uarr;</span><span data-stat="live-up">${this.formatRate(live.upBps)}</span></div>
+            </div>
+            <div class="stat-sub" data-stat="live-sub">live · ${live.devices} active device${live.devices === 1 ? '' : 's'}</div>
           </div>
         </div>
       `;
@@ -816,16 +817,16 @@ const App = {
 
       const stats = summary.stats;
       if (stats) {
-        const sessions = stats.traffic.sessions;
-        const sessionsLabel = `across ${sessions} session${sessions === 1 ? '' : 's'}`;
         setStat('online-users', stats.onlineUsers);
         setStat('online-sub', `${summary.connectedRouters}/${summary.totalRouters} routers online`);
         setStat('sales-total', this.formatMoney(stats.sales.total));
-        setStat('sales-sub', `${this.formatMoney(stats.sales.today)} today · ${this.formatMoney(stats.sales.vouchers)} vouchers · ${this.formatMoney(stats.sales.gcash)} GCash · ${this.formatMoney(stats.sales.coins)} coins`);
-        setStat('download', this.formatBytes(stats.traffic.download));
-        setStat('download-sub', sessionsLabel);
-        setStat('upload', this.formatBytes(stats.traffic.upload));
-        setStat('upload-sub', sessionsLabel);
+        setStat('sales-sub', this.salesBreakdown(stats.sales));
+
+        // Live aggregate speed replaces the old all-time Download/Upload tiles.
+        const live = stats.live || { downBps: 0, upBps: 0, devices: 0 };
+        setStat('live-down', this.formatRate(live.downBps));
+        setStat('live-up', this.formatRate(live.upBps));
+        setStat('live-sub', `live · ${live.devices} active device${live.devices === 1 ? '' : 's'}`);
       }
 
       // The vendo tally is counted and cached on the server, so it arrives with
@@ -4649,6 +4650,8 @@ const App = {
   async loadRadiusVouchers(container) {
     const data = await api.getVouchers(this.selectedRouterId, { type: 'radius' });
     const vouchers = data.vouchers || [];
+    // The edit modal pre-fills from the row that was rendered, so keep it here.
+    this.radiusVoucherList = vouchers;
 
     const availableCount = vouchers.filter(v => !v.is_used).length;
     const usedCount = vouchers.filter(v => v.is_used).length;
@@ -4694,6 +4697,7 @@ const App = {
               <th>Code</th>
               <th>Username</th>
               <th>RADIUS Profile</th>
+              <th>Rule</th>
               <th>Duration</th>
               <th>Price</th>
               <th>Status</th>
@@ -4708,23 +4712,46 @@ const App = {
               const profileName = v.radius_profile_name || '-';
               const dur = v.duration_minutes ? `${Math.floor(v.duration_minutes / 1440)}d ${Math.floor((v.duration_minutes % 1440) / 60)}h ${v.duration_minutes % 60}m` : 'Unlimited';
               const price = Number(v.price) > 0 ? `₱${Number(v.price).toFixed(2)}` : '—';
+              // Pausable time may be frozen, so it must be used before it
+              // expires; a consumable code cannot be paused and simply burns.
+              const consumable = v.voucher_rule === 'consumable';
+              const validityMins = Number(v.validity_minutes) || 0;
+              const validityNote = consumable
+                ? 'no pause'
+                : (validityMins > 0
+                  ? `expires in ${this.shortSpanText(validityMins * 60)}`
+                  : 'profile validity');
+              const ruleCell = `
+                <span class="status-badge ${consumable ? 'voucher-consumable' : 'voucher-pausable'}">
+                  ${consumable ? 'Consumable' : 'Pausable'}
+                </span>
+                <span class="voucher-rule-note">${this.escapeHtml(validityNote)}</span>
+              `;
               let statusBadge;
               if (!v.is_used) {
                 statusBadge = '<span class="status-badge voucher-available">Available</span>';
               } else {
-                statusBadge = '<span class="status-badge voucher-used">Used</span>';
+                // A used code is not necessarily finished: while its time is
+                // still running it can be edited (rule, window, minutes).
+                const left = Number(v.time_left_seconds) || 0;
+                statusBadge = '<span class="status-badge voucher-used">Used</span>' +
+                  (left > 0 ? ` <span class="voucher-rule-note">${this.shortSpanText(left)} left</span>` : '');
               }
               return `
                 <tr>
                   <td><strong>${this.escapeHtml(v.code)}</strong></td>
                   <td>${this.escapeHtml(v.username)}</td>
                   <td>${this.escapeHtml(profileName)}</td>
+                  <td>${ruleCell}</td>
                   <td>${dur}</td>
                   <td>${price}</td>
                   <td>${statusBadge}</td>
                   <td>${this.voucherUsedByCell(v)}</td>
                   <td>${created}</td>
-                  <td>
+                  <td style="white-space:nowrap">
+                    ${v.is_used && v.editable === false
+                      ? '<button class="btn btn-sm" disabled title="The time this voucher granted has run out">Edit</button>'
+                      : `<button class="btn btn-sm btn-outline" onclick="App.showEditRadiusVoucherModal(${v.id})">Edit</button>`}
                     <button class="btn btn-sm btn-danger" onclick="App.deleteVoucher(${v.id})">Delete</button>
                   </td>
                 </tr>
@@ -4755,6 +4782,31 @@ const App = {
             <option value="">-- No profile --</option>
             ${radiusProfiles.map((p) => `<option value="${p.id}" ${p.is_default ? 'selected' : ''}>${this.escapeHtml(p.name)}</option>`).join('')}
           </select>
+        </div>
+        <div class="form-group">
+          <label>Voucher Rule</label>
+          <select name="voucherRule" onchange="App.toggleVoucherValidity(this.value)">
+            <option value="pausable" selected>Pausable — customer may pause (time expires)</option>
+            <option value="consumable">Consumable — no pause (burns until spent)</option>
+          </select>
+          <small style="color:var(--text-muted)">
+            Pausable: the customer can freeze the clock, so the minutes expire after the window below.
+            Consumable: PAUSE is hidden, the clock runs until the time is spent, even while offline.
+          </small>
+        </div>
+        <div class="form-group" id="voucher-validity-group">
+          <label>Time Expires After (pausable only)</label>
+          <div style="display:flex;gap:0.5rem;align-items:center">
+            <div style="flex:1">
+              <input type="number" name="validityDays" placeholder="Days" min="0" max="365" class="form-control">
+              <small style="color:var(--text-muted)">Days</small>
+            </div>
+            <div style="flex:1">
+              <input type="number" name="validityHours" placeholder="Hours" min="0" max="23" class="form-control">
+              <small style="color:var(--text-muted)">Hours</small>
+            </div>
+          </div>
+          <small style="color:var(--text-muted)">Unused minutes are dropped when it ends. 0 = the RADIUS profile's Validity Period.</small>
         </div>
         <div class="form-group">
           <label>Uptime Limit (optional)</label>
@@ -4802,6 +4854,15 @@ const App = {
       const mins = parseInt(form.durationMins.value) || 0;
       const totalMinutes = days * 24 * 60 + hours * 60 + mins;
 
+      // The rule decides whether the customer can freeze the time. Pausable
+      // codes carry the window the granted minutes must be used inside.
+      const voucherRule = form.voucherRule && form.voucherRule.value === 'consumable'
+        ? 'consumable'
+        : 'pausable';
+      const validityMinutes = voucherRule === 'consumable'
+        ? 0
+        : (parseInt(form.validityDays.value) || 0) * 24 * 60 + (parseInt(form.validityHours.value) || 0) * 60;
+
       const result = await api.generateVouchers(this.selectedRouterId, {
         count: parseInt(form.count.value),
         codeLength: parseInt(form.codeLength.value) || 8,
@@ -4810,6 +4871,8 @@ const App = {
         prefix: form.prefix.value || undefined,
         usePassword: form.usePassword.checked || false,
         price: form.price.value ? parseFloat(form.price.value) : 0,
+        voucherRule,
+        validityMinutes,
       });
 
       this.closeModal();
@@ -4820,11 +4883,149 @@ const App = {
     }
   },
 
+  // Editing an unused RADIUS voucher. The code is the account name, so it is
+  // shown read-only; everything the code is worth can be corrected here.
+  async showEditRadiusVoucherModal(voucherId) {
+    const voucher = (this.radiusVoucherList || []).find((v) => v.id === voucherId);
+    if (!voucher) {
+      this.toast('Voucher not found - reload the list and try again', 'error');
+      return;
+    }
+    if (voucher.is_used && voucher.editable === false) {
+      this.toast('The time this voucher granted has already run out, so it can no longer be edited', 'error');
+      return;
+    }
+
+    const radiusProfiles = await api.getRadiusProfiles(this.selectedRouterId);
+    const mins = Number(voucher.duration_minutes) || 0;
+    const rule = voucher.voucher_rule === 'consumable' ? 'consumable' : 'pausable';
+    const validityMins = Number(voucher.validity_minutes) || 0;
+    // An already redeemed code edits the time the customer still holds, so the
+    // operator must see that before moving it.
+    const usedBanner = voucher.is_used ? `
+      <div class="form-group" style="padding:0.65rem 0.8rem;border-radius:8px;background:rgba(255,170,0,0.12);border:1px solid rgba(255,170,0,0.35)">
+        <strong>Already used.</strong> ${this.shortSpanText(Number(voucher.time_left_seconds) || 0)} of its time is still running.
+        <br><small style="color:var(--text-muted)">Saving re-tags that running time: the rule and the expiry window apply to it at once, and a changed uptime adds or removes the difference.</small>
+      </div>` : '';
+
+    this.openModal(`Edit Voucher ${voucher.code}`, `
+      <form id="edit-radius-voucher-form">
+        ${usedBanner}
+        <div class="form-group">
+          <label>Code</label>
+          <input type="text" value="${this.escapeAttr(voucher.code)}" disabled>
+          <small style="color:var(--text-muted)">The code is the account name and cannot change.</small>
+        </div>
+        <div class="form-group">
+          <label>RADIUS Profile</label>
+          <select name="radiusProfileId">
+            ${radiusProfiles.map((p) => `<option value="${p.id}" ${p.id === voucher.radius_profile_id ? 'selected' : ''}>${this.escapeHtml(p.name)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Voucher Rule</label>
+          <select name="voucherRule" onchange="App.toggleVoucherValidity(this.value)">
+            <option value="pausable" ${rule === 'pausable' ? 'selected' : ''}>Pausable — customer may pause (time expires)</option>
+            <option value="consumable" ${rule === 'consumable' ? 'selected' : ''}>Consumable — no pause (burns until spent)</option>
+          </select>
+        </div>
+        <div class="form-group" id="voucher-validity-group" style="${rule === 'consumable' ? 'display:none' : ''}">
+          <label>Time Expires After (pausable only)</label>
+          <div style="display:flex;gap:0.5rem;align-items:center">
+            <div style="flex:1">
+              <input type="number" name="validityDays" value="${validityMins > 0 ? Math.floor(validityMins / 1440) : ''}" placeholder="Days" min="0" max="365" class="form-control">
+              <small style="color:var(--text-muted)">Days</small>
+            </div>
+            <div style="flex:1">
+              <input type="number" name="validityHours" value="${validityMins > 0 ? Math.floor((validityMins % 1440) / 60) : ''}" placeholder="Hours" min="0" max="23" class="form-control">
+              <small style="color:var(--text-muted)">Hours</small>
+            </div>
+          </div>
+          <small style="color:var(--text-muted)">Unused minutes are dropped when it ends. 0 = the RADIUS profile's Validity Period.</small>
+        </div>
+        <div class="form-group">
+          <label>Uptime Limit</label>
+          <div style="display:flex;gap:0.5rem;align-items:center">
+            <div style="flex:1">
+              <input type="number" name="durationDays" value="${mins > 0 ? Math.floor(mins / 1440) : ''}" placeholder="Days" min="0" class="form-control">
+              <small style="color:var(--text-muted)">Days</small>
+            </div>
+            <div style="flex:1">
+              <input type="number" name="durationHours" value="${mins > 0 ? Math.floor((mins % 1440) / 60) : ''}" placeholder="Hours" min="0" max="23" class="form-control">
+              <small style="color:var(--text-muted)">Hours</small>
+            </div>
+            <div style="flex:1">
+              <input type="number" name="durationMins" value="${mins > 0 ? mins % 60 : ''}" placeholder="Minutes" min="0" max="59" class="form-control">
+              <small style="color:var(--text-muted)">Minutes</small>
+            </div>
+          </div>
+          <small style="color:var(--text-muted)">Leave all three empty for unlimited.${voucher.is_used ? ' The difference is applied to the time the customer still has.' : ' Changes apply the next time the code is entered.'}</small>
+        </div>
+        <div class="form-group">
+          <label>Price per Voucher (₱)</label>
+          <input type="number" name="price" value="${Number(voucher.price) > 0 ? Number(voucher.price) : ''}" min="0" step="0.01">
+        </div>
+      </form>
+    `, [
+      { label: 'Cancel', class: 'btn btn-outline', action: () => this.closeModal() },
+      { label: 'Save Changes', class: 'btn btn-primary', action: () => this.submitEditRadiusVoucher(voucher.id) },
+    ]);
+  },
+
+  async submitEditRadiusVoucher(voucherId) {
+    const form = document.getElementById('edit-radius-voucher-form');
+    if (!form) return;
+    try {
+      const durationMinutes = (parseInt(form.durationDays.value) || 0) * 1440
+        + (parseInt(form.durationHours.value) || 0) * 60
+        + (parseInt(form.durationMins.value) || 0);
+      const voucherRule = form.voucherRule.value === 'consumable' ? 'consumable' : 'pausable';
+      const validityMinutes = voucherRule === 'consumable'
+        ? 0
+        : (parseInt(form.validityDays.value) || 0) * 1440 + (parseInt(form.validityHours.value) || 0) * 60;
+
+      const result = await api.updateVoucher(this.selectedRouterId, voucherId, {
+        radiusProfileId: form.radiusProfileId.value ? parseInt(form.radiusProfileId.value) : undefined,
+        voucherRule,
+        validityMinutes,
+        durationMinutes: durationMinutes > 0 ? durationMinutes : null,
+        price: form.price.value ? parseFloat(form.price.value) : 0,
+      });
+
+      this.closeModal();
+      this.toast(result.warning || 'Voucher updated', result.warning ? 'warning' : 'success');
+      this.loadVoucherTab();
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
+  },
+
+  // The expiry window only means something for time the customer may pause.
+  toggleVoucherValidity(rule) {
+    const group = document.getElementById('voucher-validity-group');
+    if (!group) return;
+    group.style.display = rule === 'consumable' ? 'none' : '';
+  },
+
+  // `2d 6h` / `90m` for the rule cell (no zero components).
+  shortSpanText(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    const d = Math.floor(total / 86400);
+    const h = Math.floor((total % 86400) / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    if (d > 0) return h > 0 ? `${d}d ${h}h` : `${d}d`;
+    if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+    if (m > 0) return `${m}m`;
+    return '<1m';
+  },
+
   async loadVouchersContent(container) {
     try {
       const data = await api.getVouchers(this.selectedRouterId, { type: 'api' });
       const vouchers = data.vouchers || [];
       const routerUsers = data.routerUsers || [];
+      // The edit modal pre-fills from the row that was rendered, so keep it here.
+      this.apiVoucherCache = vouchers;
 
       const availableCount = vouchers.filter(v => !v.is_used).length;
 
@@ -4913,6 +5114,12 @@ const App = {
                     statusBadge = '<span class="status-badge voucher-used">Used</span>';
                     statusIcon = uiIcon('check-circle');
                   }
+                  // Time the customer still holds: a used code with time left
+                  // stays editable, exactly like the RADIUS tab.
+                  const voucherLeft = Number(v.time_left_seconds) || 0;
+                  const leftNote = v.is_used && voucherLeft > 0
+                    ? ` <span class="voucher-rule-note">${this.shortSpanText(voucherLeft)} left</span>`
+                    : '';
                   
                   return `
                   <tr>
@@ -4924,12 +5131,15 @@ const App = {
                     <td>
                       <div class="voucher-status">
                         <span class="voucher-status-icon">${statusIcon}</span>
-                        ${statusBadge}
+                        ${statusBadge}${leftNote}
                       </div>
                     </td>
                     <td>${this.voucherUsedByCell(v)}</td>
                     <td>${new Date(v.created_at).toLocaleDateString()}</td>
-                    <td>
+                    <td style="white-space:nowrap">
+                      ${v.is_used && v.editable === false
+                        ? '<button class="btn btn-sm" disabled title="The time this voucher granted has run out">Edit</button>'
+                        : `<button class="btn btn-sm btn-outline" onclick="App.showEditApiVoucherModal(${v.id})">Edit</button>`}
                       <button class="btn btn-sm btn-danger" onclick="App.deleteVoucher(${v.id})">Delete</button>
                     </td>
                   </tr>
@@ -5067,6 +5277,89 @@ const App = {
     }
   },
 
+  // Local-router vouchers: the code's hotspot user holds the limit-uptime, so
+  // the API refreshes it on the router when the duration changes.
+  showEditApiVoucherModal(voucherId) {
+    const voucher = (this.apiVoucherCache || []).find((v) => v.id === voucherId);
+    if (!voucher) {
+      this.toast('Voucher not found - reload the list and try again', 'error');
+      return;
+    }
+    if (voucher.is_used && voucher.editable === false) {
+      this.toast('The time this voucher granted has already run out, so it can no longer be edited', 'error');
+      return;
+    }
+
+    const mins = Number(voucher.duration_minutes) || 0;
+    const usedBanner = voucher.is_used ? `
+      <div class="form-group" style="padding:0.65rem 0.8rem;border-radius:8px;background:rgba(255,170,0,0.12);border:1px solid rgba(255,170,0,0.35)">
+        <strong>Already used.</strong> ${this.shortSpanText(Number(voucher.time_left_seconds) || 0)} of its time is still running.
+        <br><small style="color:var(--text-muted)">Saving applies the difference to that running time.</small>
+      </div>` : '';
+
+    this.openModal(`Edit Voucher ${voucher.code}`, `
+      <form id="edit-api-voucher-form">
+        ${usedBanner}
+        <div class="form-group">
+          <label>Code</label>
+          <input type="text" value="${this.escapeAttr(voucher.code)}" disabled>
+          <small style="color:var(--text-muted)">The code is the account name and cannot change.</small>
+        </div>
+        <div class="form-group">
+          <label>Profile</label>
+          <input type="text" value="${this.escapeAttr(voucher.profile || 'default')}" disabled>
+          <small style="color:var(--text-muted)">Rate limits live in the hotspot profile on the router.</small>
+        </div>
+        <div class="form-group">
+          <label>Uptime Limit</label>
+          <div style="display:flex;gap:0.5rem;align-items:center">
+            <div style="flex:1">
+              <input type="number" name="durationDays" value="${mins > 0 ? Math.floor(mins / 1440) : ''}" placeholder="Days" min="0" class="form-control">
+              <small style="color:var(--text-muted)">Days</small>
+            </div>
+            <div style="flex:1">
+              <input type="number" name="durationHours" value="${mins > 0 ? Math.floor((mins % 1440) / 60) : ''}" placeholder="Hours" min="0" max="23" class="form-control">
+              <small style="color:var(--text-muted)">Hours</small>
+            </div>
+            <div style="flex:1">
+              <input type="number" name="durationMins" value="${mins > 0 ? mins % 60 : ''}" placeholder="Minutes" min="0" max="59" class="form-control">
+              <small style="color:var(--text-muted)">Minutes</small>
+            </div>
+          </div>
+          <small style="color:var(--text-muted)">Leave all three empty for unlimited.${voucher.is_used ? ' The difference is applied to the time the customer still has.' : ''}</small>
+        </div>
+        <div class="form-group">
+          <label>Price per Voucher (₱)</label>
+          <input type="number" name="price" value="${Number(voucher.price) > 0 ? Number(voucher.price) : ''}" min="0" step="0.01">
+        </div>
+      </form>
+    `, [
+      { label: 'Cancel', class: 'btn btn-outline', action: () => this.closeModal() },
+      { label: 'Save Changes', class: 'btn btn-primary', action: () => this.submitEditApiVoucher(voucher.id) },
+    ]);
+  },
+
+  async submitEditApiVoucher(voucherId) {
+    const form = document.getElementById('edit-api-voucher-form');
+    if (!form) return;
+    try {
+      const durationMinutes = (parseInt(form.durationDays.value) || 0) * 1440
+        + (parseInt(form.durationHours.value) || 0) * 60
+        + (parseInt(form.durationMins.value) || 0);
+
+      const result = await api.updateVoucher(this.selectedRouterId, voucherId, {
+        durationMinutes: durationMinutes > 0 ? durationMinutes : null,
+        price: form.price.value ? parseFloat(form.price.value) : 0,
+      });
+
+      this.closeModal();
+      this.toast(result.warning || 'Voucher updated', result.warning ? 'warning' : 'success');
+      this.loadVoucherTab();
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
+  },
+
   async renderRadius() {
     const content = document.getElementById('page-content');
     const routers = await api.getRouters();
@@ -5090,6 +5383,7 @@ const App = {
         <div class="card-header">
           <h3>RADIUS Management</h3>
           <div style="display:flex;gap:0.5rem;align-items:center">
+            <button class="btn btn-outline" id="radius-clean-sessions" title="Delete finished RADIUS sessions and stale offline devices so the Devices tab stops loading old history">Clean old sessions</button>
             <button class="btn btn-outline" id="radius-purge-local" title="Remove local hotspot device users (MAC- or rate-named) so they can't shadow RADIUS">Purge local device users</button>
             <button class="btn btn-outline" id="radius-assign-default" title="Assign the default RADIUS profile to every account that has none">Assign default profile</button>
             <select id="radius-local-mode" class="btn btn-outline" title="RADIUS user mode for this router">
@@ -5148,6 +5442,41 @@ const App = {
         this.toast(r.message || 'Done', 'success');
       } catch (err) {
         this.toast(err.message, 'error');
+      }
+    });
+
+    // Finished accounting rows and stale device rows pile up forever and the
+    // Devices tab reads all of them on every poll, which is what made the page
+    // feel loaded down. Preview the counts first (the server rolls that
+    // transaction back, so the numbers are exact), then delete.
+    document.getElementById('radius-clean-sessions').addEventListener('click', async () => {
+      const answer = prompt('Delete old session history older than how many days?\n\nLive sessions, paused balances and devices with time left are never deleted.', '1');
+      if (answer === null) return;
+      const days = Math.min(365, Math.max(1, parseInt(answer, 10) || 1));
+      const btn = document.getElementById('radius-clean-sessions');
+      btn.disabled = true;
+      try {
+        const preview = await api.purgeOldSessions(this.selectedRouterId, days, false);
+        if (!preview.total) {
+          this.toast(`Nothing older than ${days} day${days === 1 ? '' : 's'} to clean up`, 'info');
+          return;
+        }
+        const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+        const go = confirm(
+          `Delete ${plural(preview.total, 'old record')} older than ${days} day${days === 1 ? '' : 's'}?\n\n` +
+          `- ${plural(preview.radiusSessions, 'finished RADIUS session')}\n` +
+          `- ${plural(preview.deviceSessions, 'idle visitor token')}\n` +
+          `- ${plural(preview.devices, 'stale offline device')}\n\n` +
+          `Live sessions, paused balances and devices with time left are kept.`
+        );
+        if (!go) return;
+        const result = await api.purgeOldSessions(this.selectedRouterId, days, true);
+        this.toast(result.message || 'Old sessions removed', 'success');
+        this.loadRadiusTab();
+      } catch (err) {
+        this.toast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -5630,7 +5959,6 @@ const App = {
                   <th>Status</th>
                   <th>Uptime</th>
                   <th>Time Left</th>
-                  <th>Throughput</th>
                   <th>Data Usage</th>
                   <th>Last Seen</th>
                 </tr>
@@ -6347,8 +6675,6 @@ const App = {
       const initials = this.radiusDeviceInitials(hostname || mac || d.user || '?');
       const hue = this.radiusDeviceHue(mac || d.address || displayName);
       const accessMode = d['access-mode'] || 'normal';
-      const rxRate = d['rx-rate'] || '0 bps';
-      const txRate = d['tx-rate'] || '0 bps';
       const bytesIn = parseInt(d['bytes-in'] || '0', 10) || 0;
       const bytesOut = parseInt(d['bytes-out'] || '0', 10) || 0;
       const dataTotal = bytesIn + bytesOut;
@@ -6356,22 +6682,6 @@ const App = {
       const outPct = dataTotal ? ((bytesOut / dataTotal) * 100).toFixed(1) : 0;
 
       const sessionCell = this.radiusDeviceTimeCell(d);
-
-      const trafficCell = isActive
-        ? `
-          <div class="traffic-cell">
-            <div class="traffic-row">
-              <span class="traffic-dir traffic-dir-rx">&darr;</span>
-              <span class="traffic-value" data-rate="rx">${this.escapeHtml(rxRate)}</span>
-              <span class="traffic-bar"><span class="traffic-bar-fill rx" data-rate-bar="rx" style="width: ${this.calculateRateBarWidth(rxRate)}%"></span></span>
-            </div>
-            <div class="traffic-row">
-              <span class="traffic-dir traffic-dir-tx">&uarr;</span>
-              <span class="traffic-value" data-rate="tx">${this.escapeHtml(txRate)}</span>
-              <span class="traffic-bar"><span class="traffic-bar-fill tx" data-rate-bar="tx" style="width: ${this.calculateRateBarWidth(txRate)}%"></span></span>
-            </div>
-          </div>`
-        : '<span class="radius-muted">&mdash;</span>';
 
       const dataCell = `
         <div class="data-cell">
@@ -6411,7 +6721,6 @@ const App = {
           <td>${statusCell}</td>
           <td class="radius-mono" data-field="uptime">${this.escapeHtml(d.uptime || '-')}</td>
           <td data-field="device-time">${sessionCell}</td>
-          <td>${trafficCell}</td>
           <td>${dataCell}</td>
           <td class="radius-muted" data-field="last-seen" title="${escAttr(d['last-seen'] || '')}">${this.formatTimeAgo(d['last-seen'])}</td>
         </tr>`;
@@ -6472,13 +6781,6 @@ const App = {
 
       // Ended sessions keep their stored values - only live ones animate.
       if (device.state === 'online') {
-        const rxRate = device['rx-rate'] || '0 bps';
-        const txRate = device['tx-rate'] || '0 bps';
-        setText('[data-rate="rx"]', rxRate, 'rxRate');
-        setWidth('[data-rate-bar="rx"]', this.calculateRateBarWidth(rxRate), 'rxBar');
-        setText('[data-rate="tx"]', txRate, 'txRate');
-        setWidth('[data-rate-bar="tx"]', this.calculateRateBarWidth(txRate), 'txBar');
-
         const bytesIn = parseInt(device['bytes-in'] || '0', 10) || 0;
         const bytesOut = parseInt(device['bytes-out'] || '0', 10) || 0;
         const dataTotal = bytesIn + bytesOut;
@@ -8836,8 +9138,8 @@ Then join your network:
           <div class="form-group">
             <label>Reply language</label>
             <select id="ai-support-language" class="form-control">
-              <option value="auto" ${language === 'auto' ? 'selected' : ''}>Match the customer (Tagalog / English)</option>
-              <option value="fil" ${language === 'fil' ? 'selected' : ''}>Always Tagalog or Taglish</option>
+              <option value="auto" ${language === 'auto' ? 'selected' : ''}>Match the customer (Tagalog / Cebuano / English)</option>
+              <option value="fil" ${language === 'fil' ? 'selected' : ''}>Always Tagalog or Taglish (Cebuano if they write Cebuano)</option>
               <option value="en" ${language === 'en' ? 'selected' : ''}>Always English</option>
             </select>
           </div>
@@ -10008,7 +10310,8 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
           </div>
         </div>
         <p style="font-size:.8rem;opacity:.7;margin:0 0 .75rem">
-          Click a machine's name to open its settings. Sales and customers are counted on the panel,
+          Click a machine's name to open its settings. The grid ranks itself by today's coins -
+          the top earner first - and both the money and the customers are counted on the panel,
           refreshed every 5 seconds.
         </p>
         <div id="aircoins-cards" class="aircoins-cards">${this.renderAirCoinsCardsInner(devices)}</div>
@@ -10025,29 +10328,45 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
       .some((field) => String(field || '').toLowerCase().indexOf(query) !== -1);
   },
 
+  // Today's take decides the running order: the machine that earned the most
+  // this shop day sits first, so the eye lands where the money is. Ties fall
+  // back to the number of feeds and then the name, which keeps a quiet shop
+  // from reshuffling the grid on every 5s tick.
+  airCoinsIncomeRank(devices) {
+    const amount = (d, field) => Number((d && d.summary && d.summary[field]) || 0);
+    return devices.slice().sort((a, b) => (
+      amount(b, 'coinsToday') - amount(a, 'coinsToday')
+      || amount(b, 'salesToday') - amount(a, 'salesToday')
+      || String(a.name || '').localeCompare(String(b.name || ''))
+    ));
+  },
+
   renderAirCoinsCardsInner(devices) {
     const money = (v) => this.formatMoney(Number(v) || 0);
     // The poller repaints this markup from the full device list, so the query is
     // re-applied here rather than once at the call site.
     const query = String(this._airCoinsSearch || '').trim().toLowerCase();
     const shown = query ? devices.filter((d) => this.airCoinsMatches(d, query)) : devices;
+    // Ranked here, not at the call site: the first paint, a search repaint and
+    // the 5s poll all come through this function, so all three agree.
+    const ranked = this.airCoinsIncomeRank(shown);
     // The shop's tally rides inside the grid: the 5-second poller swaps this
     // markup, so the online/offline count can never drift from the cards under
     // it the way a separately painted header would.
-    const onlineCount = shown.filter((d) => d.online).length;
+    const onlineCount = ranked.filter((d) => d.online).length;
     const counts = `
       <div class="aircoins-counts">
         <span class="status-badge connected">${onlineCount} online</span>
-        <span class="status-badge disconnected">${shown.length - onlineCount} offline</span>
-        <span style="opacity:.6">${devices.length} vendo${devices.length === 1 ? '' : 's'} registered${query ? ` · ${shown.length} matching` : ''}</span>
+        <span class="status-badge disconnected">${ranked.length - onlineCount} offline</span>
+        <span style="opacity:.6">${devices.length} vendo${devices.length === 1 ? '' : 's'} registered${query ? ` · ${ranked.length} matching` : ''}</span>
       </div>`;
-    if (!shown.length) {
+    if (!ranked.length) {
       return counts + `
         <div class="empty-state" style="grid-column:1/-1">
           <p>No sub-vendos match &ldquo;${this.escapeHtml(query)}&rdquo;.</p>
         </div>`;
     }
-    return counts + shown.map((d) => {
+    return counts + ranked.map((d) => {
       const live = d.summary || {};
       const slot = live.slot;
       const online = !!d.online;
@@ -13867,16 +14186,28 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     this._aiSupportOn = chatSettings.ai_support_enabled === true || Number(chatSettings.ai_support_enabled) === 1;
 
     content.innerHTML = `
-      <div class="chat-layout">
+      <div class="chat-layout${this._chatTab === 'reports' ? ' reports' : ''}">
         <div class="card chat-threads-card">
           <div class="chat-threads-head">
-            <h3>${uiIcon('message')} Conversations</h3>
+            ${this.chatTabsHtml()}
             <button class="btn btn-outline btn-sm" onclick="App.refreshChat()">${uiIcon('refresh')} Refresh</button>
           </div>
-          <div class="chat-thread-list" id="chat-thread-list"></div>
+          ${this._chatTab === 'reports'
+            ? '<div class="chat-ticket-list" id="chat-ticket-list"></div>'
+            : '<div class="chat-thread-list" id="chat-thread-list"></div>'}
         </div>
         <div class="card chat-convo-card" id="chat-convo"></div>
       </div>`;
+
+    this.startChatPollers();
+
+    if (this._chatTab === 'reports') {
+      // The Reports tab owns the right pane as well: it shows the report being
+      // worked, not the conversation.
+      this._chatActiveId = null;
+      await this.loadChatTickets();
+      return;
+    }
 
     this.renderChatThreadList();
 
@@ -13889,8 +14220,33 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
         ? 'Select a conversation to read messages.'
         : 'No conversations yet. Messages sent from the hotspot portal will appear here.'}</div>`;
     }
+  },
 
-    this.startChatPollers();
+  // Inbox | Reports. The count on the tab is the number of reports somebody
+  // still has to finish, so an empty inbox can never hide a waiting customer.
+  chatTabsHtml() {
+    const tab = this._chatTab === 'reports' ? 'reports' : 'inbox';
+    const open = Number(this._chatOpenTickets) || 0;
+    return `<div class="chat-tabs">
+      <button class="chat-tab ${tab === 'inbox' ? 'active' : ''}" onclick="App.setChatTab('inbox')">${uiIcon('message')} Inbox</button>
+      <button class="chat-tab ${tab === 'reports' ? 'active' : ''}" onclick="App.setChatTab('reports')">${uiIcon('file-text')} Reports<span class="chat-tab-count" id="chat-tab-count"${open ? '' : ' style="display:none"'}>${open > 99 ? '99+' : open}</span></button>
+    </div>`;
+  },
+
+  paintChatTabCount() {
+    const el = document.getElementById('chat-tab-count');
+    if (!el) return;
+    const open = Number(this._chatOpenTickets) || 0;
+    el.textContent = open > 99 ? '99+' : String(open);
+    el.style.display = open > 0 ? '' : 'none';
+  },
+
+  async setChatTab(tab) {
+    const next = tab === 'reports' ? 'reports' : 'inbox';
+    if (next === this._chatTab) return;
+    this._chatTab = next;
+    this._chatActiveTicketId = null;
+    await this.renderChat();
   },
 
   renderChatThreadList() {
@@ -13908,6 +14264,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
           <div class="chat-thread-top">
             <span class="chat-thread-name">${this.escapeHtml(this.chatThreadLabel(t))}</span>
             ${this.chatAiChip(t)}
+            ${this.chatTicketChip(t)}
             <span class="chat-thread-time">${this.chatTime(t.last_message_at || t.created_at, true)}</span>
           </div>
           <div class="chat-thread-sub">${this.escapeHtml(t.router_name || (t.router_id ? `Router #${t.router_id}` : 'No router'))}</div>
@@ -13943,6 +14300,26 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     }
     if (state === 'on') return this._aiSupportOn ? '<span class="ai-chip on">AI</span>' : '';
     return '<span class="ai-chip off">Human</span>';
+  },
+
+  // The report this conversation is about, when there is one. It is a link, not
+  // decoration: clicking it opens the report instead of just naming it.
+  chatTicketChip(thread) {
+    const ticket = thread && thread.ticket;
+    if (!ticket || !ticket.id) return '';
+    const status = String(ticket.status || 'open');
+    return `<span class="ticket-chip ${this.escapeAttr(status)}" title="${this.escapeAttr(ticket.subject || 'Report')}" onclick="event.stopPropagation(); App.openChatTicket(${ticket.id})">#${ticket.id} · ${this.escapeHtml(this.chatTicketStatusLabel(status))}</span>`;
+  },
+
+  chatTicketStatusLabel(status) {
+    switch (String(status || '')) {
+      case 'open': return 'open';
+      case 'working': return 'working';
+      case 'waiting_customer': return 'waiting on customer';
+      case 'resolved': return 'resolved';
+      case 'closed': return 'closed';
+      default: return String(status || '');
+    }
   },
 
   // Where the customer physically sits: the sub-vendo serving their VLAN/DHCP
@@ -14064,9 +14441,14 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
       const actionLine = meta.action
         ? `<div class="chat-action-line">${uiIcon('tool')} ${this.escapeHtml(this.chatActionLabel(meta.action))}</div>`
         : '';
+      // A report message is code-written, not model-written: it is marked so the
+      // admin can see at a glance that the customer has already been told.
+      const ticketLine = meta.ticket
+        ? `<div class="chat-action-line ticket">${uiIcon('file-text')} Report #${Number(meta.ticket)} · ${this.escapeHtml(this.chatTicketStatusLabel(meta.ticketStatus))}</div>`
+        : '';
       return `
         <div class="chat-row ${out ? 'out' : 'in'}${isBot ? ' bot' : ''}">
-          <div class="chat-bubble">${content}${actionLine}</div>
+          <div class="chat-bubble">${content}${actionLine}${ticketLine}</div>
           <div class="chat-time">${isBot ? 'AI assistant' : out ? 'You' : 'User'} · ${this.chatTime(m.created_at, true)}</div>
         </div>`;
     }).join('');
@@ -14124,6 +14506,10 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
 
   async refreshChat() {
     if (this.currentPage !== 'chat') return;
+    if (this._chatTab === 'reports') {
+      await this.loadChatTickets(true);
+      return;
+    }
     try {
       this._chatThreads = await api.getChatThreads();
       this.renderChatThreadList();
@@ -14246,6 +14632,321 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     }
   },
 
+  // ---------- Report tickets ----------
+  // The admin's half of a hand-off: what was asked, who is on it, and what the
+  // customer is told. Everything the customer reads is written by the server
+  // (services/supportTickets.ts) so a preview cannot drift from the real copy.
+
+  async loadChatTickets(silent) {
+    let data = { tickets: [], counts: {} };
+    try {
+      data = await api.getSupportTickets(this._chatTicketFilter || '');
+    } catch (err) {
+      if (!silent) this.toast('Failed to load reports: ' + err.message, 'error');
+      return;
+    }
+    this._chatTickets = data.tickets || [];
+    this._chatTicketCounts = data.counts || {};
+    this._chatOpenTickets = Number(this._chatTicketCounts.active) || 0;
+    this.renderChatTickets();
+    this.paintChatTabCount();
+    this.updateChatBadge(this._chatUnread || 0, this._chatOpenTickets);
+
+    const wanted = this._chatActiveTicketId || (this._chatTickets[0] && this._chatTickets[0].id) || 0;
+    if (!wanted) {
+      this._chatActiveTicketId = null;
+      const convo = document.getElementById('chat-convo');
+      if (convo) {
+        convo.innerHTML = '<div class="chat-panel-empty">No reports here yet. A hand-off from the chat opens one automatically.</div>';
+      }
+      return;
+    }
+    // A silent refresh (the 5s tick) repaints the list but keeps a report open
+    // with its draft intact unless the report itself moved.
+    const row = this._chatTickets.find((t) => t.id === wanted);
+    const stamp = row ? `${row.status}:${row.updated_at}` : '';
+    if (!silent || stamp !== this._chatTicketStamp) await this.selectChatTicket(wanted, silent);
+  },
+
+  renderChatTickets() {
+    const el = document.getElementById('chat-ticket-list');
+    if (!el) return;
+    const tickets = this._chatTickets || [];
+    const counts = this._chatTicketCounts || {};
+    const filter = this._chatTicketFilter || '';
+    const filters = [
+      ['', 'All reports'],
+      ['active', `Open work${counts.active ? ` (${counts.active})` : ''}`],
+      ['open', 'Open'],
+      ['working', 'Working'],
+      ['waiting_customer', 'Waiting on customer'],
+      ['resolved', 'Resolved'],
+      ['closed', 'Closed'],
+    ];
+    el.innerHTML = `
+      <div class="chat-ticket-tools">
+        <select class="chat-ticket-filter" onchange="App.filterChatTickets(this.value)">
+          ${filters.map(([value, label]) => `<option value="${value}"${value === filter ? ' selected' : ''}>${label}</option>`).join('')}
+        </select>
+        <input class="chat-ticket-search" type="search" placeholder="Search reports..." value="${this.escapeAttr(this._chatTicketSearch || '')}"
+          oninput="App.searchList('_chatTicketSearch', 'chat-ticket-rows', this.value)">
+      </div>
+      <table class="chat-tickets-table">
+        <thead><tr><th>#</th><th>Customer</th><th>Machine</th><th>Status</th><th>Age</th></tr></thead>
+        <tbody id="chat-ticket-rows">
+          ${tickets.length
+            ? tickets.map((t) => this.chatTicketRow(t)).join('')
+            : '<tr><td colspan="5" class="list-search-empty">No reports match this filter.</td></tr>'}
+        </tbody>
+      </table>`;
+    if (this._chatTicketSearch) this.applyTableSearch('chat-ticket-rows', this._chatTicketSearch);
+  },
+
+  chatTicketRow(ticket) {
+    const status = String(ticket.status || 'open');
+    return `<tr class="${ticket.id === this._chatActiveTicketId ? 'active' : ''}" onclick="App.selectChatTicket(${ticket.id})">
+      <td>#${ticket.id}</td>
+      <td class="ticket-customer">${this.escapeHtml(this.chatThreadLabel({ mac: ticket.mac, id: ticket.thread_id }))}<small>${this.escapeHtml(ticket.subject || '')}</small></td>
+      <td>${this.escapeHtml(ticket.vendo_name || 'unmapped')}</td>
+      <td><span class="ticket-status ${this.escapeAttr(status)}">${this.escapeHtml(this.chatTicketStatusLabel(status))}</span></td>
+      <td>${this.escapeHtml(this.chatAge(ticket.created_at))}</td>
+    </tr>`;
+  },
+
+  // "12m" / "3h" / "2d": how long this has been somebody's work.
+  chatAge(value) {
+    if (!value) return '';
+    const text = String(value);
+    const iso = text.indexOf('T') === -1 ? text.replace(' ', 'T') + 'Z' : text;
+    const ms = Date.now() - new Date(iso).getTime();
+    if (!Number.isFinite(ms) || ms < 0) return '';
+    const minutes = Math.floor(ms / 60000);
+    if (minutes < 60) return `${Math.max(1, minutes)}m`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}h`;
+    return `${Math.floor(hours / 24)}d`;
+  },
+
+  filterChatTickets(value) {
+    this._chatTicketFilter = value || '';
+    this._chatActiveTicketId = null;
+    this.loadChatTickets();
+  },
+
+  async selectChatTicket(ticketId, keepDraft) {
+    this._chatActiveTicketId = ticketId;
+    this.renderChatTickets();
+    const convo = document.getElementById('chat-convo');
+    if (convo) convo.innerHTML = '<div class="chat-panel-empty">Loading report...</div>';
+    try {
+      const ticket = await api.getSupportTicket(ticketId);
+      this._chatTicketDetail = ticket;
+      this._chatTicketStamp = `${ticket.status}:${ticket.updated_at}`;
+      if (!keepDraft) {
+        this._chatTicketDraftResolution = '';
+        this._chatTicketDraftNote = '';
+      }
+      this.paintChatTicket(ticket);
+    } catch (err) {
+      if (convo) convo.innerHTML = `<div class="chat-panel-empty">Error: ${this.escapeHtml(err.message)}</div>`;
+    }
+  },
+
+  paintChatTicket(ticket) {
+    const convo = document.getElementById('chat-convo');
+    if (!convo) return;
+    const status = String(ticket.status || 'open');
+    const customer = this.chatThreadLabel({ mac: ticket.mac, id: ticket.thread_id });
+    const where = ticket.vendo
+      ? `${ticket.vendo.name}${ticket.vendo.ip ? ` (${ticket.vendo.ip})` : ''}`
+      : (ticket.vendo_name || 'machine not identified');
+    const events = (ticket.events || []).map((event) => `
+      <li>
+        <span class="ticket-event-when">${this.escapeHtml(this.chatTime(event.created_at, true))}</span>
+        <span class="ticket-event-what">${event.from_status && event.to_status && event.from_status !== event.to_status
+          ? `${this.escapeHtml(this.chatTicketStatusLabel(event.from_status))} &rarr; <strong>${this.escapeHtml(this.chatTicketStatusLabel(event.to_status))}</strong>`
+          : this.escapeHtml(this.chatTicketStatusLabel(event.to_status || event.from_status || 'note'))}</span>
+        <span class="ticket-event-who">${this.escapeHtml(event.actor || 'system')}</span>
+        ${event.note ? `<span class="ticket-event-note">${this.escapeHtml(event.note)}</span>` : ''}
+      </li>`).join('');
+
+    convo.innerHTML = `
+      <div class="chat-convo-head">
+        <div class="chat-convo-title">
+          <div class="chat-thread-avatar">${uiIcon('file-text')}</div>
+          <div>
+            <h3>Report #${ticket.id} · ${this.escapeHtml(ticket.subject || 'Customer report')}</h3>
+            <span>${this.escapeHtml(customer)} · ${this.escapeHtml(ticket.router_name || (ticket.router_id ? `Router #${ticket.router_id}` : 'No router'))}</span>
+            <span class="chat-net-line">${this.escapeHtml(where)}${ticket.client_ip ? ` · client ${this.escapeHtml(ticket.client_ip)}` : ''}</span>
+          </div>
+        </div>
+        <div class="chat-convo-actions">
+          <button class="btn btn-outline btn-sm" onclick="App.openChatTicketConversation(${ticket.thread_id})">${uiIcon('message')} Open conversation</button>
+        </div>
+      </div>
+      <div class="chat-convo-body chat-ticket-body">
+        <div class="ticket-meta">
+          <span class="ticket-status ${this.escapeAttr(status)}">${this.escapeHtml(this.chatTicketStatusLabel(status))}</span>
+          <span class="ticket-fact">${this.escapeHtml(ticket.category || 'other')}</span>
+          <span class="ticket-fact">${this.escapeHtml(ticket.priority || 'normal')} priority</span>
+          <span class="ticket-fact">opened ${this.escapeHtml(this.chatTime(ticket.created_at, true))}</span>
+          ${ticket.resolved_at ? `<span class="ticket-fact">resolved ${this.escapeHtml(this.chatTime(ticket.resolved_at, true))}</span>` : ''}
+          ${ticket.reopened_from ? `<span class="ticket-fact">follows report #${ticket.reopened_from}</span>` : ''}
+        </div>
+
+        <div class="ticket-block">
+          <h4>What the customer asked</h4>
+          <pre class="ticket-summary">${this.escapeHtml(ticket.summary || '(no details recorded)')}</pre>
+        </div>
+
+        ${ticket.resolution ? `<div class="ticket-block"><h4>Resolution sent</h4><p>${this.escapeHtml(ticket.resolution)}</p></div>` : ''}
+
+        <div class="ticket-block">
+          <h4>Move the report</h4>
+          ${this.chatTicketActions(ticket)}
+        </div>
+
+        <div class="ticket-block">
+          <h4>What the customer will read</h4>
+          <p class="ticket-preview" id="chat-ticket-preview">${this.escapeHtml(this.chatResolutionPreview(ticket))}</p>
+        </div>
+
+        <div class="ticket-block">
+          <h4>Internal note <small>staff only, never sent to the customer</small></h4>
+          <textarea class="chat-textarea" id="chat-ticket-note" rows="2" placeholder="What did you check or decide?">${this.escapeHtml(this._chatTicketDraftNote || '')}</textarea>
+          <button class="btn btn-outline btn-sm" onclick="App.addChatTicketNote()">Add note</button>
+        </div>
+
+        <div class="ticket-block">
+          <h4>Timeline</h4>
+          <ul class="ticket-events">${events || '<li><span class="ticket-event-note">No entries yet.</span></li>'}</ul>
+        </div>
+      </div>`;
+
+    // The resolution box is the message that goes to the customer, so the
+    // preview under it follows the typing, not the saved text.
+    const box = document.getElementById('chat-ticket-resolution');
+    if (box) {
+      box.addEventListener('input', () => {
+        this._chatTicketDraftResolution = box.value;
+        const preview = document.getElementById('chat-ticket-preview');
+        if (preview) preview.textContent = this.chatResolutionPreview(ticket, box.value);
+      });
+    }
+    const noteBox = document.getElementById('chat-ticket-note');
+    if (noteBox) noteBox.addEventListener('input', () => { this._chatTicketDraftNote = noteBox.value; });
+  },
+
+  chatTicketActions(ticket) {
+    const status = String(ticket.status || 'open');
+    const button = (next, label, cls) => `<button class="btn ${cls} btn-sm" onclick="App.setChatTicketStatus(${ticket.id}, '${next}')">${label}</button>`;
+    if (status === 'resolved' || status === 'closed') {
+      return `<p class="ticket-locked">This report is ${this.escapeHtml(this.chatTicketStatusLabel(status))}. If the customer writes again, the assistant answers again and asks whether it is the same issue; a new report opens only when it is needed.</p>`;
+    }
+    return `
+      <div class="ticket-actions">
+        ${status === 'open' || status === 'waiting_customer' ? button('working', 'Start working', 'btn-outline') : ''}
+        ${status === 'open' || status === 'working' ? button('waiting_customer', 'Ask the customer', 'btn-outline') : ''}
+      </div>
+      <textarea class="chat-textarea" id="chat-ticket-resolution" rows="2"
+        placeholder="What was done (resolution) or what you are asking the customer.">${this.escapeHtml(this._chatTicketDraftResolution || '')}</textarea>
+      <div class="ticket-actions">
+        ${button('resolved', 'Resolve and tell the customer', 'btn-primary')}
+        ${button('closed', 'Close without a resolution', 'btn-outline')}
+      </div>`;
+  },
+
+  // The sentence the customer will actually receive. The copy comes from the
+  // server with {{resolution}} left as a token, so this is a substitution, not
+  // a second copy of the shop's words.
+  chatResolutionPreview(ticket, typed) {
+    const copy = (ticket && ticket.copy) || {};
+    const resolution = String(typed == null ? (this._chatTicketDraftResolution || '') : typed).trim();
+    if (String(ticket && ticket.status) === 'resolved') {
+      return String(copy.resolved || '').replace('{{resolution}}', ticket.resolution || '');
+    }
+    if (String(ticket && ticket.status) === 'waiting_customer') {
+      return String(copy.waiting_customer_note || copy.waiting_customer || '').replace('{{note}}', resolution || '...');
+    }
+    return String(copy.resolved || '').replace('{{resolution}}', resolution || '...');
+  },
+
+  async setChatTicketStatus(ticketId, status) {
+    const box = document.getElementById('chat-ticket-resolution');
+    const draft = box ? box.value.trim() : '';
+    if (status === 'resolved' && !draft) {
+      this.toast('Write what was done for the customer first', 'error');
+      if (box) box.focus();
+      return;
+    }
+    const labels = {
+      working: 'Start working on this report',
+      waiting_customer: 'Ask the customer and wait for the answer',
+      resolved: 'Resolve this report and send the resolution',
+      closed: 'Close this report',
+    };
+    if (!confirm(`${labels[status] || status}?\n\nThe customer is told in the chat.`)) return;
+    try {
+      const res = await api.updateSupportTicket(ticketId, {
+        status,
+        resolution: status === 'resolved' ? draft : '',
+        note: status === 'waiting_customer' ? draft : '',
+      });
+      this._chatTicketDraftResolution = '';
+      this._chatTicketDraftNote = '';
+      this._chatOpenTickets = Number(res.counts && res.counts.active) || 0;
+      if (res.ticket) {
+        this._chatTicketDetail = res.ticket;
+        this._chatTicketStamp = `${res.ticket.status}:${res.ticket.updated_at}`;
+        this.paintChatTicket(res.ticket);
+      }
+      this.toast('Report updated - the customer was told', 'success');
+      await this.loadChatTickets(true);
+      this.refreshChatBadge();
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
+  },
+
+  async addChatTicketNote() {
+    if (!this._chatActiveTicketId) return;
+    const box = document.getElementById('chat-ticket-note');
+    const note = box ? box.value.trim() : '';
+    if (!note) {
+      this.toast('Write a note first', 'error');
+      return;
+    }
+    try {
+      const res = await api.addSupportTicketNote(this._chatActiveTicketId, note);
+      this._chatTicketDraftNote = '';
+      if (res.ticket) {
+        this._chatTicketDetail = res.ticket;
+        this._chatTicketStamp = `${res.ticket.status}:${res.ticket.updated_at}`;
+        this.paintChatTicket(res.ticket);
+        this.toast('Note added', 'success');
+      }
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
+  },
+
+  // From a thread's ticket chip: jump to the report itself.
+  async openChatTicket(ticketId) {
+    this._chatTab = 'reports';
+    this._chatActiveTicketId = ticketId;
+    this._chatActiveId = null;
+    this._chatTicketStamp = '';
+    await this.renderChat();
+  },
+
+  // From a report back to the chat it came from.
+  async openChatTicketConversation(threadId) {
+    this._chatTab = 'inbox';
+    this._chatActiveId = threadId;
+    this._chatActiveTicketId = null;
+    await this.renderChat();
+  },
+
   startChatPollers() {
     this.clearChatPollers();
     this._chatPollTimer = setInterval(() => {
@@ -14274,7 +14975,7 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
       clearInterval(this._chatNavTimer);
       this._chatNavTimer = null;
     }
-    this.updateChatBadge(0);
+    this.updateChatBadge(0, 0);
   },
 
   async pollChatNotifications() {
@@ -14282,7 +14983,8 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
       const data = await api.getChatUnread();
       const unread = data.unread || 0;
       const lastId = data.last_id || 0;
-      this.updateChatBadge(unread);
+      this._chatUnread = unread;
+      this.updateChatBadge(unread, data.openTickets);
       if (!this._chatBaselineSet) {
         this._chatBaselineSet = true;
         this._chatNotifiedId = lastId;
@@ -14302,18 +15004,33 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
   async refreshChatBadge() {
     try {
       const data = await api.getChatUnread();
-      this.updateChatBadge(data.unread || 0);
+      this._chatUnread = data.unread || 0;
+      this.updateChatBadge(data.unread || 0, data.openTickets);
       this._chatNotifiedId = Math.max(this._chatNotifiedId || 0, data.last_id || 0);
     } catch (err) {
       // ignore
     }
   },
 
-  updateChatBadge(unread) {
+  // Two different numbers share the Chat item in the sidebar: unread messages
+  // (someone is waiting) and open reports (someone is waiting on YOU to finish).
+  // They are kept apart on purpose - a single badge would hide one behind the
+  // other.
+  updateChatBadge(unread, openTickets) {
     const badge = document.getElementById('chat-nav-badge');
-    if (!badge) return;
-    badge.textContent = unread > 99 ? '99+' : String(unread);
-    badge.style.display = unread > 0 ? '' : 'none';
+    if (badge) {
+      badge.textContent = unread > 99 ? '99+' : String(unread);
+      badge.style.display = unread > 0 ? '' : 'none';
+    }
+    if (typeof openTickets === 'number') {
+      this._chatOpenTickets = openTickets;
+      const tickets = document.getElementById('chat-ticket-nav-badge');
+      if (tickets) {
+        tickets.textContent = openTickets > 99 ? '99+' : String(openTickets);
+        tickets.style.display = openTickets > 0 ? '' : 'none';
+      }
+      this.paintChatTabCount();
+    }
   },
 
   closeModal() {
@@ -14392,6 +15109,26 @@ var sessionCookieName = "${config.sessionCookieName || 'juanfi_sid'}";
     const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  },
+
+  // The Total Sales tile's second line: one day's takings, split the same
+  // three ways. Every figure on it is today's, so the parts add up to the
+  // "today" total the line starts with. Both render sites use this so the
+  // first paint and the 2s repaint can never say different things.
+  salesBreakdown(sales) {
+    const s = sales || {};
+    return `${this.formatMoney(s.today)} today · ${this.formatMoney(s.todayVouchers)} vouchers · ${this.formatMoney(s.todayGcash)} GCash · ${this.formatMoney(s.todayCoins)} coins`;
+  },
+
+  // Bits per second -> "12.4 Mbps". The overview speed tile repaints every 2s,
+  // so this stays allocation-light.
+  formatRate(bps) {
+    const value = Number(bps) || 0;
+    if (value <= 0) return '0 bps';
+    if (value < 1000) return `${Math.round(value)} bps`;
+    if (value < 1e6) return `${(value / 1000).toFixed(1)} kbps`;
+    if (value < 1e9) return `${(value / 1e6).toFixed(1)} Mbps`;
+    return `${(value / 1e9).toFixed(1)} Gbps`;
   },
 };
 

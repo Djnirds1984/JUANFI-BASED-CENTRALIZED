@@ -815,6 +815,8 @@ router.post('/convert', async (req: Request, res: Response) => {
       authMode: routerRow.auth_mode || 'api',
       hybridLocalUsers: Number(routerRow.radius_local_users) === 1,
       logTag: 'wallet-convert',
+      txnId: reference,
+      source: 'wallet',
       insideTx: (tx: any) => {
         debit(tx, {
           accountId: account.id,

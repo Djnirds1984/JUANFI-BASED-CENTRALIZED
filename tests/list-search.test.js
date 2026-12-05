@@ -31,7 +31,9 @@ test('the AirCoins sub-vendo cards can be searched without losing the filter on 
   assert.ok(inner.includes('this._airCoinsSearch'), 'the renderer reads the stored query');
   assert.ok(inner.includes('devices.filter((d) => this.airCoinsMatches(d, query))'), 'rows are filtered');
   assert.ok(inner.includes('No sub-vendos match'), 'a search that matches nothing says so');
-  assert.ok(/const onlineCount = shown\.filter/.test(inner), 'the tally counts the visible cards');
+  // The tally counts the visible cards - and they are ranked by today's coins
+  // before the count, so the same list feeds the badges and the grid.
+  assert.ok(/const onlineCount = ranked\.filter/.test(inner), 'the tally counts the visible cards');
 
   // Name, IP and firmware are what a card prints, so those are what it matches.
   const matches = methodBody('airCoinsMatches');
@@ -101,8 +103,10 @@ test('the search boxes are styled and their value is attribute-safe', () => {
   assert.ok(attr.includes(".replace(/'/g, '&#39;')"));
 
   // Every box goes through it, so a stray quote cannot break its own header.
-  const boxes = page.match(/value="\$\{this\.escapeAttr\(/g) || [];
-  assert.equal(boxes.length, 4, 'all four search boxes escape their value');
+  // Four tables plus the reports queue on the chat page. Other value="..."
+  // fields (voucher edit modals) are outside this contract.
+  const boxes = page.match(/value="\$\{this\.escapeAttr\(this\._[a-zA-Z]+Search/g) || [];
+  assert.equal(boxes.length, 5, 'all five search boxes escape their value');
   const raw = page.match(/value="\$\{this\.escapeHtml\(this\._[a-zA-Z]+Search/g) || [];
   assert.deepEqual(raw, [], 'no search box uses the quote-unsafe escaper');
 });

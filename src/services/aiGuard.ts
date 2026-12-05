@@ -143,3 +143,26 @@ export function asksForHuman(text: string): boolean {
   if (!value) return false;
   return HUMAN_REQUESTS.some((re) => re.test(value));
 }
+
+/**
+ * A customer who is asking FOR a person, not merely addressing one.
+ *
+ * "Admin, dili maka-hulog ang barya" opens with the same word as "I want to
+ * talk to the admin", and the two must not be treated alike: the first still
+ * gets the coin checklist, the second has already decided it wants a human and
+ * must not be pushed through troubleshooting first. Only the decision counts
+ * here, which is why the patterns name a request instead of a role.
+ */
+const DIRECT_HUMAN_DEMANDS = [
+  /\b(gusto|nais|pwede|pwedi|pakiusap|pakig)\b[^.!?\n]{0,30}\b(makausap|kausapin|makig-?istorya|istorya|tawagin|awagin|reportahan)\b/i,
+  /\b(talk|speak)\s+to\s+(a|an|the)?\s*(person|human|manager|supervisor|admin|owner)\b/i,
+  /\b(i\s+want|i\s+need)\s+(to\s+talk|a|an)\s+(to\s+)?(a\s+|an\s+)?(person|human|manager|supervisor)\b/i,
+  /\b(manager|supervisor|superbisor|may-?ari|tag-?iya|owner)\b/i,
+  /\breal\s+(person|human)\b/i,
+];
+
+export function demandsAPerson(text: string): boolean {
+  const value = String(text ?? '').trim();
+  if (!value) return false;
+  return DIRECT_HUMAN_DEMANDS.some((re) => re.test(value));
+}

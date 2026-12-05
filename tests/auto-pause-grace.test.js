@@ -76,6 +76,20 @@ function addSession(routerId, mac, username, remaining = 600) {
   return Number(info.lastInsertRowid);
 }
 
+function addLot(routerId, username, seconds, rule, state) {
+  const info = db.prepare(
+    `INSERT INTO time_lots (router_id, username, txn_id, source, rule, minutes, seconds_left,
+        validity_seconds, state, starts_at, expires_at)
+     VALUES (?, ?, ?, 'coin', ?, ?, ?, 0, ?, ?, ?)`
+  ).run(
+    routerId, username, `TX-${crypto.randomBytes(4).toString('hex')}`, rule,
+    Math.round(seconds / 60), seconds, state,
+    state === 'active' ? stamp() : null,
+    null,
+  );
+  return Number(info.lastInsertRowid);
+}
+
 const live = (username, mac) => ({
   user: username,
   'mac-address': mac.replace(/:/g, '-').toUpperCase(),
@@ -174,6 +188,44 @@ test('the username match ignores case and stray whitespace', () => {
   syncSessionsWithDevices(routerId, [live(' Voucher9 ', 'aa:bb:cc:00:00:05')]);
 
   assert.equal(Number(account(acctId).paused), 0, 'still connected, so never paused');
+});
+
+test('pausable time still freezes while a consumable voucher waits in the queue', () => {
+  const routerId = addRouter();
+  // matchOf/keyOf keep only hex characters, so the ledger wants MAC-like names.
+  const name = 'AABBCCDD1101';
+  const acctId = addAccount(routerId, 'aa:bb:cc:dd:11:01', 30);
+  const sessionId = addSession(routerId, 'aa:bb:cc:dd:11:01', 'aa:bb:cc:dd:11:01', 600);
+  addLot(routerId, name, 600, 'pausable', 'active');
+  addLot(routerId, name, 1800, 'consumable', 'queued');
+
+  syncSessionsWithDevices(routerId, []);
+  advance(61_000);
+  syncSessionsWithDevices(routerId, []);
+
+  const acct = account(acctId);
+  assert.equal(Number(acct.paused), 1, 'the purchase running now is pausable, so it freezes');
+  const row = session(sessionId);
+  assert.equal(row.status, 'paused');
+  assert.equal(Number(row.remaining_seconds), 2400,
+    'the frozen balance is everything owned: running pausable + queued voucher');
+});
+
+test('a running consumable voucher refuses to freeze even with pausable time queued', () => {
+  const routerId = addRouter();
+  const acctId = addAccount(routerId, 'aa:bb:cc:dd:11:02', 30);
+  const sessionId = addSession(routerId, 'aa:bb:cc:dd:11:02', 'aa:bb:cc:dd:11:02', 900);
+  addLot(routerId, 'AABBCCDD1102', 900, 'consumable', 'active');
+  addLot(routerId, 'AABBCCDD1102', 600, 'pausable', 'queued');
+
+  syncSessionsWithDevices(routerId, []);
+  advance(61_000);
+  syncSessionsWithDevices(routerId, []);
+
+  const acct = account(acctId);
+  assert.equal(Number(acct.paused), 0, 'a consumable purchase must keep burning');
+  assert.ok(acct.expiry_at, 'the wall clock keeps running, nothing was frozen');
+  assert.equal(Number(session(sessionId).remaining_seconds), 900, 'the balance was not clawed back');
 });
 
 test('AUTO_PAUSE_OFFLINE_GRACE_SEC=0 keeps the old immediate pause', () => {

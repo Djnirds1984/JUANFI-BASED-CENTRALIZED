@@ -4,8 +4,10 @@ import { getDb } from '../database';
 import { mikroTikService } from '../services/mikrotik';
 import { authMiddleware } from '../middleware/auth';
 import {
-  creditMacAccount, bindMacToken, propagateTimeToRouter,
+  creditMacAccount, bindMacToken, propagateTimeToRouter, secondsToUptimeLimit,
 } from '../services/timeCredit';
+import { rebuildAccountTime } from '../services/timeLots';
+import { stampUtc } from '../services/validityWindow';
 import { attachVoucherUsedBy, recordVoucherUse } from '../services/voucherUsage';
 
 const router = Router();
@@ -65,7 +67,7 @@ router.post('/coin-auth', async (req: Request, res: Response) => {
 
   try {
     const { expiryAt, hadRemaining, accountUsername } = db.transaction(() =>
-      creditMacAccount(db, routerId, macNoColon, duration, authMode))();
+      creditMacAccount(db, routerId, macNoColon, duration, authMode, { source: 'coin' }))();
 
     bindMacToken(routerId, macNoColon, accountUsername, expiryAt);
 
@@ -140,6 +142,18 @@ router.post('/redeem', async (req: Request, res: Response) => {
     return;
   }
 
+  // The code decides how the time behaves once it lands on the device:
+  //   consumable - no pause; the clock burns until the time is spent, so it
+  //                carries no validity deadline.
+  //   pausable   - the customer may freeze it, so the granted time expires
+  //                after the operator's window (0 = the profile's Validity).
+  const voucherRule = String(voucher.voucher_rule || 'pausable') === 'consumable'
+    ? 'consumable'
+    : 'pausable';
+  const validitySec = voucherRule === 'consumable'
+    ? 0
+    : Math.max(0, Math.round(Number(voucher.validity_minutes) || 0) * 60);
+
   try {
     // Mark-used + credit in ONE transaction: any failure rolls back both, so
     // the voucher is never lost nor double-spent.
@@ -155,7 +169,12 @@ router.post('/redeem', async (req: Request, res: Response) => {
       // The portal knows the phone: this is the one redemption path that can
       // record the MAC itself, so the shop can find the customer afterwards.
       recordVoucherUse(db, voucher.id, macNoColon);
-      return creditMacAccount(db, routerId, macNoColon, minutes, authMode);
+      return creditMacAccount(db, routerId, macNoColon, minutes, authMode, {
+        txnId: `VOUCHER-${voucher.id}`,
+        source: 'voucher',
+        rule: voucherRule,
+        validitySeconds: validitySec > 0 ? validitySec : undefined,
+      });
     })();
 
     // The voucher's own account must not stay usable after redemption.
@@ -202,10 +221,17 @@ router.post('/redeem', async (req: Request, res: Response) => {
       0,
       Math.floor((new Date(expiryAt.replace(' ', 'T') + 'Z').getTime() - Date.now()) / 1000)
     );
-    console.log(`redeem: voucher ${codeClean} -> ${accountUsername} (+${minutes}min, remaining ${remainingSeconds}s) router=${routerId}`);
+    console.log(`redeem: voucher ${codeClean} (${voucherRule}) -> ${accountUsername} (+${minutes}min, remaining ${remainingSeconds}s) router=${routerId}`);
     // `minutes` lets the portal tell the customer what was just added on top
     // of the time they already had.
-    res.json({ success: true, remainingSeconds, minutes, extended: hadRemaining, username: accountUsername });
+    res.json({
+      success: true,
+      remainingSeconds,
+      minutes,
+      extended: hadRemaining,
+      rule: voucherRule,
+      username: accountUsername,
+    });
   } catch (err: any) {
     res.status(err.status || 500).json({ error: err.message });
   }
@@ -220,6 +246,141 @@ function generateCode(length: number = 8): string {
     code += chars.charAt(Math.floor(Math.random() * chars.length));
   }
   return code;
+}
+
+/** The DB stores bare UTC `YYYY-MM-DD HH:MM:SS`. */
+function dbTimeMs(value: any): number {
+  if (!value) return 0;
+  const ms = new Date(String(value).replace(' ', 'T') + 'Z').getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Can this voucher still be edited, and how much of the time it granted is
+ * still alive? An unused code always can. A used code stays editable while
+ * the time it handed out is still there: the ledger lot(s) its redemption
+ * created, or - for a code burned straight at the router login, which has no
+ * ledger - the operator's own window (validity, else duration) from used_at.
+ */
+function voucherEditState(
+  db: any,
+  routerId: number,
+  voucher: any,
+  now: number = Date.now(),
+): { editable: boolean; liveSeconds: number; tracked: boolean } {
+  if (Number(voucher?.is_used) !== 1) return { editable: true, liveSeconds: 0, tracked: false };
+
+  let lots: any[] = [];
+  try {
+    lots = db.prepare(
+      'SELECT state, seconds_left, expires_at FROM time_lots WHERE router_id = ? AND txn_id = ?'
+    ).all(routerId, `VOUCHER-${voucher.id}`) as any[];
+  } catch {
+    lots = [];
+  }
+  if (lots.length) {
+    const liveSeconds = lots.reduce((sum, lot) => {
+      const state = String(lot.state || '');
+      if (state !== 'active' && state !== 'queued') return sum;
+      if (Number(lot.seconds_left) <= 0) return sum;
+      if (lot.expires_at && dbTimeMs(lot.expires_at) <= now) return sum;
+      return sum + Math.max(0, Number(lot.seconds_left) || 0);
+    }, 0);
+    return { editable: liveSeconds > 0, liveSeconds, tracked: true };
+  }
+
+  const usedMs = dbTimeMs(voucher.used_at);
+  if (!usedMs) return { editable: false, liveSeconds: 0, tracked: false };
+  const durationMs = Math.max(0, Number(voucher.duration_minutes) || 0) * 60000;
+  const validityMs = Math.max(0, Number(voucher.validity_minutes) || 0) * 60000;
+  // The validity window is a hard deadline; without one, the granted duration
+  // is the only bound (approximate once pauses are involved - deliberately
+  // generous, because dropping a real customer's time is the worse mistake).
+  const deadline = usedMs + (validityMs > 0 ? validityMs : durationMs);
+  const liveSeconds = deadline > now ? Math.floor((deadline - now) / 1000) : 0;
+  if (validityMs > 0 || durationMs > 0) return { editable: liveSeconds > 0, liveSeconds, tracked: false };
+  return { editable: true, liveSeconds: 0, tracked: false };
+}
+
+const normUser = (value: any) =>
+  String(value || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+
+/**
+ * Push an edit onto the time a redeemed code still owns.
+ *
+ * A portal redemption creates ONE ledger lot (`VOUCHER-<id>`), and the portal
+ * total, the expiry RADIUS hands out and the pause decision all derive from it,
+ * so the edit has to land there: the rule and the expiry window are re-tagged,
+ * and a changed duration moves the balance by the difference. Nothing is
+ * invented - shrinking a lot to zero closes it exactly like a spent purchase.
+ */
+function applyVoucherEditToLots(
+  db: any,
+  routerId: number,
+  voucherId: number,
+  edit: { rule: string; validitySeconds: number; deltaSeconds: number; now?: number },
+): { liveSeconds: number; username: string; paused: boolean; touched: boolean } {
+  const now = edit.now ?? Date.now();
+  const lots = db.prepare(
+    `SELECT * FROM time_lots
+      WHERE router_id = ? AND txn_id = ?
+        AND state IN ('active', 'queued') AND seconds_left > 0
+      ORDER BY CASE state WHEN 'active' THEN 0 ELSE 1 END, id`,
+  ).all(routerId, `VOUCHER-${voucherId}`) as any[];
+  if (!lots.length) return { liveSeconds: 0, username: '', paused: false, touched: false };
+
+  const validitySec = Math.max(0, Math.floor(Number(edit.validitySeconds) || 0));
+  let delta = Math.floor(Number(edit.deltaSeconds) || 0);
+  for (const lot of lots) {
+    const isActive = String(lot.state) === 'active';
+    let seconds = Math.max(0, Math.floor(Number(lot.seconds_left) || 0));
+    if (delta !== 0) {
+      if (delta > 0) {
+        seconds += delta;
+        delta = 0;
+      } else {
+        const take = Math.min(seconds, -delta);
+        seconds -= take;
+        delta += take;
+      }
+    }
+    // A queued lot must not keep a wall clock (its window starts when it is
+    // promoted); an active lot restarts its window from this edit.
+    const expiresAt = isActive && validitySec > 0 ? stampUtc(now + validitySec * 1000) : null;
+    db.prepare(
+      `UPDATE time_lots
+          SET rule = ?, validity_seconds = ?, seconds_left = ?, minutes = ?,
+              state = ?, expires_at = ?, updated_at = datetime('now')
+        WHERE id = ?`,
+    ).run(
+      edit.rule === 'consumable' ? 'consumable' : 'pausable',
+      validitySec,
+      seconds,
+      Math.ceil(seconds / 60),
+      seconds > 0 ? (isActive ? 'active' : 'queued') : 'consumed',
+      seconds > 0 ? expiresAt : null,
+      lot.id,
+    );
+  }
+
+  const username = String(lots[0].username || '');
+  const acct = db.prepare(
+    `SELECT COALESCE(paused, 0) AS paused FROM hotspot_users
+      WHERE router_id = ?
+        AND UPPER(REPLACE(REPLACE(REPLACE(username, ':', ''), '-', ''), '.', '')) = ?
+      LIMIT 1`,
+  ).get(routerId, String(username).replace(/[^0-9a-fA-F]/g, '').toUpperCase()) as any;
+  const live = db.prepare(
+    `SELECT COALESCE(SUM(seconds_left), 0) AS s FROM time_lots
+      WHERE router_id = ? AND txn_id = ? AND state IN ('active', 'queued')`,
+  ).get(routerId, `VOUCHER-${voucherId}`) as any;
+
+  return {
+    liveSeconds: Math.max(0, Math.floor(Number(live?.s) || 0)),
+    username,
+    paused: Number(acct?.paused) === 1,
+    touched: true,
+  };
 }
 
 router.get('/router/:routerId', async (req: Request, res: Response) => {
@@ -314,6 +475,15 @@ router.get('/router/:routerId', async (req: Request, res: Response) => {
     // device the mirror still knows under that login.
     attachVoucherUsedBy(db, vouchers as any[]);
 
+    // Used codes stay editable while the time they granted is still alive, so
+    // the panel can grey out (and explain) the ones that really are done.
+    const editNow = Date.now();
+    for (const v of vouchers as any[]) {
+      const state = voucherEditState(db, routerId, v, editNow);
+      v.editable = state.editable;
+      v.time_left_seconds = state.liveSeconds;
+    }
+
     res.json({ vouchers, total, routerUsers });
   } catch (error) {
     console.error('Get vouchers error:', error);
@@ -324,10 +494,20 @@ router.get('/router/:routerId', async (req: Request, res: Response) => {
 router.post('/router/:routerId/generate', async (req: Request, res: Response) => {
   try {
     const routerId = parseInt(req.params.routerId);
-    const { count, profile, durationMinutes, dataLimitMb, prefix, codeLength, radiusProfileId, usePassword, price } = req.body;
+    const {
+      count, profile, durationMinutes, dataLimitMb, prefix, codeLength, radiusProfileId,
+      usePassword, price, voucherRule, validityMinutes,
+    } = req.body;
 
     const quantity = Math.min(count || 1, 100);
     const codeLen = Math.min(Math.max(parseInt(codeLength) || 8, 4), 20);
+    // The rule travels with the code: pausable (the customer may freeze the
+    // clock, so the time must be used within validityMinutes) or consumable
+    // (no pause - it burns until spent, so no deadline is stored).
+    const rule = String(voucherRule || 'pausable') === 'consumable' ? 'consumable' : 'pausable';
+    const validityValue = rule === 'consumable'
+      ? 0
+      : Math.min(Math.max(parseInt(validityMinutes) || 0, 0), 525600); // <= 1 year
     // Selling price per voucher (optional, for sales tracking / display).
     const priceValue = price === undefined || price === null || price === '' ? 0 : Number(price);
     if (!Number.isFinite(priceValue) || priceValue < 0 || priceValue > 1000000) {
@@ -353,8 +533,8 @@ router.post('/router/:routerId/generate', async (req: Request, res: Response) =>
 
     const vouchers: any[] = [];
     const insertStmt = db.prepare(
-      `INSERT INTO vouchers (router_id, code, username, password, profile, duration_minutes, data_limit_mb, expires_at, radius_profile_id, price)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO vouchers (router_id, code, username, password, profile, duration_minutes, data_limit_mb, expires_at, radius_profile_id, price, voucher_rule, validity_minutes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     const insertHotspotUserStmt = db.prepare(
@@ -381,7 +561,9 @@ router.post('/router/:routerId/generate', async (req: Request, res: Response) =>
           dataLimitMb || null,
           null,
           isRadius ? rProfileId : null,
-          priceValue
+          priceValue,
+          rule,
+          validityValue
         );
 
         if (isRadius) {
@@ -404,6 +586,8 @@ router.post('/router/:routerId/generate', async (req: Request, res: Response) =>
           dataLimitMb,
           radiusProfileId: isRadius ? rProfileId : null,
           price: priceValue,
+          voucherRule: rule,
+          validityMinutes: validityValue,
         });
       }
     });
@@ -497,6 +681,218 @@ router.delete('/router/:routerId/:voucherId', async (req: Request, res: Response
     res.json({ message: 'Voucher deleted' });
   } catch (error) {
     console.error('Delete voucher error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Editing an issued voucher: the code is the account identity, so it never
+// changes - only what the code is worth (time, price, rule, profile).
+//
+// A code that was already redeemed still edits the time it handed out, as long
+// as some of that time is alive (the customer's own remaining balance, not the
+// calendar): the redemption's ledger lot is what the portal total, the CoA and
+// `expiry_at` are derived from, so the edit is applied to that lot and the
+// account is rebuilt from it. Once the granted time is spent (or its window
+// passed) the code is history and stays locked.
+router.put('/router/:routerId/:voucherId', async (req: Request, res: Response) => {
+  try {
+    const routerId = parseInt(req.params.routerId);
+    const voucherId = parseInt(req.params.voucherId);
+    const db = getDb();
+
+    const voucher = db
+      .prepare('SELECT * FROM vouchers WHERE id = ? AND router_id = ?')
+      .get(voucherId, routerId) as any;
+
+    if (!voucher) {
+      res.status(404).json({ error: 'Voucher not found' });
+      return;
+    }
+
+    const isUsed = Number(voucher.is_used) === 1;
+    const editState = voucherEditState(db, routerId, voucher);
+    if (!editState.editable) {
+      res.status(400).json({
+        error: isUsed
+          ? 'The time this voucher granted has already run out, so it can no longer be edited'
+          : 'This voucher can no longer be edited',
+      });
+      return;
+    }
+
+    const routerRow = db.prepare('SELECT auth_mode, radius_local_users FROM routers WHERE id = ?').get(routerId) as any;
+    const isRadius = routerRow?.auth_mode === 'radius';
+    const authMode = routerRow?.auth_mode || 'api';
+    const hybridLocalUsers = Number(routerRow?.radius_local_users) === 1;
+    const body = req.body || {};
+    // What the code was worth before the edit: a used code's live lot only
+    // moves by the DIFFERENCE, never to the new absolute value.
+    const previousMinutes = Math.max(0, Number(voucher.duration_minutes) || 0);
+
+    // Time: absent = keep, null/'' = unlimited, otherwise minutes.
+    let durationMinutes: number | null = voucher.duration_minutes ?? null;
+    if ('durationMinutes' in body) {
+      if (body.durationMinutes === null || body.durationMinutes === '') {
+        durationMinutes = null;
+      } else {
+        const mins = Math.floor(Number(body.durationMinutes));
+        if (!Number.isFinite(mins) || mins < 0 || mins > 525600) {
+          res.status(400).json({ error: 'durationMinutes must be a number from 0 to 525600' });
+          return;
+        }
+        durationMinutes = mins > 0 ? mins : null;
+      }
+    }
+
+    let price = Number(voucher.price) || 0;
+    if ('price' in body) {
+      price = body.price === null || body.price === '' ? 0 : Number(body.price);
+      if (!Number.isFinite(price) || price < 0 || price > 1000000) {
+        res.status(400).json({ error: 'price must be a number from 0 to 1000000' });
+        return;
+      }
+    }
+
+    // The rule decides whether the granted minutes may be paused. Consumable
+    // time never expires, so it never stores a validity window.
+    let rule = String(voucher.voucher_rule || 'pausable') === 'consumable' ? 'consumable' : 'pausable';
+    if ('voucherRule' in body) {
+      rule = String(body.voucherRule) === 'consumable' ? 'consumable' : 'pausable';
+    }
+    let validityMinutes = Number(voucher.validity_minutes) || 0;
+    if ('validityMinutes' in body) {
+      validityMinutes = Math.min(Math.max(parseInt(body.validityMinutes) || 0, 0), 525600);
+    }
+    if (rule === 'consumable') validityMinutes = 0;
+
+    // A RADIUS voucher must keep a radius profile: that column is what puts it
+    // on the RADIUS tab and what RADIUS auth reads when the code is entered.
+    let radiusProfileId = voucher.radius_profile_id ?? null;
+    let profileName = voucher.profile;
+    if (isRadius && body.radiusProfileId !== undefined && body.radiusProfileId !== null && body.radiusProfileId !== '') {
+      const requested = parseInt(body.radiusProfileId);
+      if (!Number.isFinite(requested)) {
+        res.status(400).json({ error: 'radiusProfileId must be a number' });
+        return;
+      }
+      const prof = db
+        .prepare('SELECT id, name FROM radius_profiles WHERE id = ? AND router_id = ?')
+        .get(requested, routerId) as any;
+      if (!prof) {
+        res.status(400).json({ error: 'RADIUS profile not found for this router' });
+        return;
+      }
+      radiusProfileId = prof.id;
+      profileName = prof.name;
+    }
+
+    // API mode keeps the limit on the router. A code can already be online
+    // before the list noticed (is_used is synced when the list is opened), and
+    // recreating its router user would drop that customer - refuse first.
+    // (A used code's local user is not recreated at all below.)
+    if (!isUsed && authMode !== 'radius' && mikroTikService.isConnected(routerId)) {
+      try {
+        const sessions = await mikroTikService.getActiveSessions(routerId, { maxAgeMs: 0 });
+        const wanted = String(voucher.username).toLowerCase();
+        if (sessions.some((s: any) => String(s.user || '').toLowerCase() === wanted)) {
+          res.status(409).json({ error: 'This code is online right now - edit it after the customer logs out' });
+          return;
+        }
+      } catch {
+        // A router that cannot list sessions must not block a panel edit.
+      }
+    }
+
+    db.prepare(
+      `UPDATE vouchers
+          SET duration_minutes = ?, price = ?, voucher_rule = ?, validity_minutes = ?,
+              radius_profile_id = ?, profile = ?
+        WHERE id = ? AND router_id = ?`
+    ).run(durationMinutes, price, rule, validityMinutes, radiusProfileId, profileName, voucherId, routerId);
+
+    // RADIUS mode: the code's own login row carries the profile used to build
+    // the reply attributes, so it must follow the edit.
+    if (isRadius) {
+      db.prepare('UPDATE hotspot_users SET radius_profile_id = ? WHERE router_id = ? AND username = ?')
+        .run(radiusProfileId, routerId, voucher.username);
+    }
+
+    let routerSynced = false;
+    let warning: string | undefined;
+
+    if (isUsed) {
+      // The code is already spent, but the time it granted is not: take the
+      // edit onto the redemption's own lot and republish the account from it.
+      const deltaSeconds = (Number(durationMinutes) || 0) * 60 - previousMinutes * 60;
+      const applied = editState.tracked
+        ? applyVoucherEditToLots(db, routerId, voucherId, {
+            rule,
+            validitySeconds: rule === 'consumable' ? 0 : validityMinutes * 60,
+            deltaSeconds,
+          })
+        : { liveSeconds: 0, username: '', paused: false, touched: false };
+
+      if (applied.touched) {
+        const rebuilt = rebuildAccountTime(db, routerId, applied.username);
+        // A paused account keeps its frozen balance in device_sessions and has
+        // no wall clock to push; everyone else gets the new remaining time on
+        // the live session (CoA in RADIUS, refreshed local user in API mode).
+        if (!applied.paused) {
+          await propagateTimeToRouter({
+            db,
+            routerId,
+            macNoColon: normUser(applied.username),
+            authMode,
+            hybridLocalUsers,
+            isExtend: deltaSeconds > 0,
+            expiryAt: rebuilt.expiryAt,
+            hadRemaining: true,
+            accountUsername: applied.username,
+            logTag: 'voucher-edit',
+          });
+        }
+        routerSynced = true;
+      } else {
+        // Burned straight at the router login: RADIUS handed the minutes out
+        // as a Session-Timeout and the panel keeps no ledger entry to move.
+        warning = 'Saved - but this code was used directly at the router login, ' +
+          'so the session that is already running keeps its own time';
+      }
+    } else if (authMode !== 'radius' && mikroTikService.isConnected(routerId)) {
+      // API mode: the router holds the limit-uptime, so refresh the local login.
+      // Unused guarantees nothing is online under it (the list handler marks
+      // active logins used), so recreating the user cannot cut a session.
+      try {
+        const users = await mikroTikService.getHotspotUsers(routerId);
+        const existing = users.find((u: any) => u.name === voucher.username);
+        if (existing && existing['.id']) {
+          await mikroTikService.removeHotspotUser(routerId, existing['.id']);
+        }
+        await mikroTikService.createHotspotUser(routerId, {
+          username: voucher.username,
+          profile: profileName,
+          uptimeLimit: durationMinutes ? secondsToUptimeLimit(durationMinutes * 60) : undefined,
+          comment: `Voucher: ${voucher.code}`,
+        });
+        routerSynced = true;
+      } catch (err) {
+        warning = 'Saved in the panel, but the router user could not be updated: ' + (err as Error).message;
+        console.error('Voucher edit router sync failed:', (err as Error).message);
+      }
+    } else if (!isRadius) {
+      warning = 'Saved in the panel only - the router is offline, so its hotspot user limit was not changed';
+    }
+
+    const updated = db.prepare('SELECT * FROM vouchers WHERE id = ?').get(voucherId);
+    const after = voucherEditState(db, routerId, updated);
+    res.json({
+      message: 'Voucher updated',
+      voucher: updated ? { ...(updated as any), editable: after.editable, time_left_seconds: after.liveSeconds } : updated,
+      routerSynced,
+      warning,
+    });
+  } catch (error) {
+    console.error('Update voucher error:', error);
     res.status(500).json({ error: 'Internal server error' });
   }
 });

@@ -72,9 +72,21 @@
 		send: 'M2.01 21L23 12 2.01 3 2 10l15 2-15 2z'
 	};
 
-	var root, fab, badge, panel, list, textarea, sendBtn, attachBtn, fileInput, imagePreview, previewImg, previewName, errorBox, statusLine, assistLine, talkBtn, typingRow;
+	var root, fab, badge, panel, list, textarea, sendBtn, attachBtn, fileInput, imagePreview, previewImg, previewName, errorBox, statusLine, assistLine, talkBtn, typingRow, ticketStrip;
 	var aiState = 'bot';
 	var TALK_TO_HUMAN_TEXT = 'Can I talk to a human staff member please?';
+	/** The report this conversation became, as the server describes it. */
+	var ticket = null;
+	/** Last coin-slot nudge the server sent; -1 until the first poll lands. */
+	var coinRefreshSeen = -1;
+	var dismissedTicket = 0;
+	var TICKET_WORDS = {
+		open: 'with admin',
+		working: 'with admin (working on it)',
+		waiting_customer: 'waiting for your answer',
+		resolved: 'resolved',
+		closed: 'closed'
+	};
 
 	function buildUi() {
 		root = el('div', 'chat-widget-root');
@@ -106,6 +118,14 @@
 		header.appendChild(closeBtn);
 
 		list = el('div', 'chat-messages');
+
+		/*
+		 * The report, if this conversation became one. It is built once and only
+		 * updated by the poll: no extra request, no extra state, and the customer
+		 * can always see that somebody has their complaint, even after closing the
+		 * panel and coming back.
+		 */
+		ticketStrip = el('div', 'chat-ticket-strip');
 
 		/*
 		 * The assistant answers here, but the customer must always be one tap away
@@ -175,6 +195,7 @@
 
 		panel.appendChild(header);
 		panel.appendChild(list);
+		panel.appendChild(ticketStrip);
 		panel.appendChild(assistLine);
 		panel.appendChild(composer);
 
@@ -253,6 +274,27 @@
 		pollTimer = setTimeout(function () { poll(false); }, isOpen ? POLL_OPEN_MS : POLL_IDLE_MS);
 	}
 
+	/**
+	 * The assistant asked the customer to look at the coin slot.
+	 *
+	 * The portal page owns the coin dialog, so this file only announces it: by an
+	 * event (any page may listen) and by calling the portal's own hook when it is
+	 * there. The first value seen is remembered without acting - a page that
+	 * loads in the middle of a conversation must not fire a stale nudge.
+	 */
+	function handleCoinRefresh(value) {
+		var seen = parseInt(value, 10) || 0;
+		if (coinRefreshSeen < 0) { coinRefreshSeen = seen; return; }
+		if (seen <= coinRefreshSeen) return;
+		coinRefreshSeen = seen;
+		try {
+			document.dispatchEvent(new CustomEvent('aircoins:coin-refresh', { detail: { count: seen } }));
+		} catch (e) {}
+		if (window.AircoinsPortal && typeof window.AircoinsPortal.refreshCoinStatus === 'function') {
+			window.AircoinsPortal.refreshCoinStatus();
+		}
+	}
+
 	function poll(force) {
 		if (!hasIdentity()) return;
 		var url = API + '/thread?' + identityQuery() + (lastId ? '&after=' + lastId : '');
@@ -263,7 +305,11 @@
 			})
 			.then(function (data) {
 				(data.messages || []).forEach(function (msg) { appendMessage(msg); });
-				if (data.thread) setAiState(data.thread.ai_state);
+				if (data.thread) {
+					setAiState(data.thread.ai_state);
+					handleCoinRefresh(data.thread.coin_refresh);
+				}
+				setTicket(data.ticket);
 				setTyping(!!data.aiPending);
 				if (isOpen) {
 					if (data.unread) clearUnread();
@@ -309,6 +355,10 @@
 		} else {
 			bubble.textContent = msg.body;
 		}
+		/* A message that belongs to the report is marked, so "Report #12 is open"
+		 * never reads like ordinary small talk from the assistant. */
+		var metaInfo = parseMeta(msg.meta);
+		if (metaInfo.ticket) bubble.appendChild(el('div', 'chat-ticket-tag', 'Report #' + metaInfo.ticket));
 		wrap.appendChild(bubble);
 		var meta = formatTime(msg.created_at);
 		var who = isBot ? 'Assistant' : '';
@@ -316,6 +366,55 @@
 		list.appendChild(wrap);
 		if (msg.id > lastId) lastId = msg.id;
 		scrollToBottom();
+	}
+
+	function parseMeta(raw) {
+		if (!raw) return {};
+		try {
+			var parsed = JSON.parse(raw);
+			return parsed && typeof parsed === 'object' ? parsed : {};
+		} catch (e) {
+			return {};
+		}
+	}
+
+	/**
+	 * The report strip above the composer: the ticket number, what is happening
+	 * to it, and - once it is resolved - the admin's own resolution, which the
+	 * customer can dismiss when they have read it.
+	 */
+	function setTicket(next) {
+		if (!ticketStrip) return;
+		ticket = next || null;
+		if (!ticket || !ticket.id || dismissedTicket === ticket.id) {
+			ticketStrip.classList.remove('show');
+			return;
+		}
+		var status = String(ticket.status || 'open');
+		// The poll runs every few seconds; only rebuild when the report moved.
+		var signature = status + '|' + String(ticket.resolution || '');
+		if (ticketStrip.dataset.sig === signature && ticketStrip.classList.contains('show')) return;
+		ticketStrip.dataset.sig = signature;
+		ticketStrip.className = 'chat-ticket-strip show ' + status;
+		ticketStrip.innerHTML = '';
+		ticketStrip.appendChild(el('span', 'chat-ticket-dot'));
+		var text = el('span', 'chat-ticket-text');
+		text.appendChild(el('strong', '', 'Report #' + ticket.id));
+		text.appendChild(document.createTextNode(' \u00b7 ' + (TICKET_WORDS[status] || status)));
+		if (status === 'resolved' && ticket.resolution) {
+			text.appendChild(el('div', 'chat-ticket-resolution', ticket.resolution));
+		}
+		ticketStrip.appendChild(text);
+		if (status === 'resolved' || status === 'closed') {
+			var close = el('button', 'chat-ticket-dismiss', '\u00d7');
+			close.type = 'button';
+			close.setAttribute('aria-label', 'Dismiss');
+			close.addEventListener('click', function () {
+				dismissedTicket = ticket.id;
+				ticketStrip.classList.remove('show');
+			});
+			ticketStrip.appendChild(close);
+		}
 	}
 
 	/** Same state words the panel shows, reduced to what a customer needs. */

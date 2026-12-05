@@ -6,6 +6,7 @@ import { mikroTikService } from '../services/mikrotik';
 import { authMiddleware } from '../middleware/auth';
 import { SHOP_SQL_SHIFT } from '../services/shopTime';
 import { vendoPulse } from '../services/vendoPulse';
+import { liveTrafficTotals } from '../services/liveTraffic';
 
 const router = Router();
 
@@ -13,11 +14,11 @@ router.use(authMiddleware);
 
 /**
  * Overview tiles: who is online right now, what the shop has taken in and how
- * much traffic the network has carried. Every figure is an aggregate over the
- * panel's own tables - the same rows the RADIUS tab and the Sales Report read -
- * so the three pages always agree.
+ * fast the network is moving at this moment. Every figure is an aggregate over
+ * the panel's own tables - the same rows the RADIUS tab and the Sales Report
+ * read - so the three pages always agree.
  */
-function buildOverviewStats(db: any) {
+export function buildOverviewStats(db: any) {
   const scalar = (sql: string): number => {
     const row = db.prepare(sql).get() as any;
     return Number(row?.v) || 0;
@@ -31,34 +32,37 @@ function buildOverviewStats(db: any) {
   const gcash = sum('payments', 'amount', "status = 'paid'");
   const coins = sum('aircoins_sales', 'coins', "status IN ('ok', 'unassigned')");
 
-  // Bytes the users pulled (input) and pushed (output), summed over every
-  // session the panel has recorded.
-  const traffic = db.prepare(
-    `SELECT COUNT(*) AS sessions,
-            COALESCE(SUM(input_octets), 0) AS download,
-            COALESCE(SUM(output_octets), 0) AS upload
-     FROM radius_sessions`
-  ).get() as any;
+  // "Today" is the shop's own day: a sale at 00:23 local is today's money, even
+  // though its UTC stamp still says the day before. The line under the tile
+  // reads as one day's takings, so every channel on it is counted on that same
+  // day - a today figure sitting next to lifetime channel figures adds up to
+  // nothing.
+  const todayWhere = (column: string) =>
+    `date(${column}, '${SHOP_SQL_SHIFT}') = date('now', '${SHOP_SQL_SHIFT}')`;
+  const todayVouchers = sum('vouchers', 'price', `is_used = 1 AND ${todayWhere('used_at')}`);
+  const todayGcash = sum('payments', 'amount', `status = 'paid' AND ${todayWhere('paid_at')}`);
+  const todayCoins = sum(
+    'aircoins_sales',
+    'coins',
+    `status IN ('ok', 'unassigned') AND ${todayWhere('created_at')}`
+  );
 
+  // The old "Total Download / Total Upload" tiles numbered every finished
+  // session, so they re-summed the whole accounting table on every 2s poll.
+  // The live speed tile replaced them; session history still lives in
+  // RADIUS > Logs and RADIUS > Devices.
   return {
     onlineUsers: scalar("SELECT COUNT(*) AS v FROM active_devices WHERE status = 'active'"),
     sales: {
+      // Headline: lifetime takings. The line under it is today only.
       total: vouchers + gcash + coins,
-      // "Today" is the shop's own day: a sale at 00:23 local is today's money,
-      // even though its UTC stamp still says the day before.
-      today:
-        sum('vouchers', 'price', `is_used = 1 AND date(used_at, '${SHOP_SQL_SHIFT}') = date('now', '${SHOP_SQL_SHIFT}')`) +
-        sum('payments', 'amount', `status = 'paid' AND date(paid_at, '${SHOP_SQL_SHIFT}') = date('now', '${SHOP_SQL_SHIFT}')`) +
-        sum('aircoins_sales', 'coins', `status IN ('ok', 'unassigned') AND date(created_at, '${SHOP_SQL_SHIFT}') = date('now', '${SHOP_SQL_SHIFT}')`),
-      vouchers,
-      gcash,
-      coins,
+      today: todayVouchers + todayGcash + todayCoins,
+      todayVouchers,
+      todayGcash,
+      todayCoins,
     },
-    traffic: {
-      sessions: Number(traffic?.sessions) || 0,
-      download: Number(traffic?.download) || 0,
-      upload: Number(traffic?.upload) || 0,
-    },
+    // Live aggregate speed of every device the router reports as online.
+    live: liveTrafficTotals(),
   };
 }
 

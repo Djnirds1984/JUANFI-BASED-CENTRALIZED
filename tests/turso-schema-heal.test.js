@@ -62,7 +62,9 @@ test('ensureTables creates every synced table on a fresh cloud database', async 
 
 test('cloud hotspot_users schema includes the newest local columns', async () => {
   const cloud = fakeCloud();
-  await turso.ensureTables(cloud);
+  // force: the schema pass is cached per configured URL, and every fake cloud
+  // here shares the unconfigured '' URL.
+  await turso.ensureTables(cloud, true);
   const cols = cloud.columns('hotspot_users');
   assert.ok(cols.includes('paused'), 'paused missing');
   assert.ok(cols.includes('grace_used_at'), 'grace_used_at missing');
@@ -85,7 +87,7 @@ test('ensureTables heals an old cloud table without losing rows', async () => {
   `);
   cloud.db.exec("INSERT INTO hotspot_users (router_id, username, password) VALUES (1, 'ROAMER1', 'pw')");
 
-  await turso.ensureTables(cloud);
+  await turso.ensureTables(cloud, true);
 
   const cols = cloud.columns('hotspot_users');
   assert.ok(cols.includes('paused'), 'paused should be added by the heal');
@@ -101,8 +103,8 @@ test('ensureTables heals an old cloud table without losing rows', async () => {
 
 test('ensureTables is idempotent on an already-healed cloud', async () => {
   const cloud = fakeCloud();
-  await turso.ensureTables(cloud);
+  await turso.ensureTables(cloud, true);
   const before = cloud.columns('hotspot_users').join(',');
-  await turso.ensureTables(cloud);
+  await turso.ensureTables(cloud, true);
   assert.equal(cloud.columns('hotspot_users').join(','), before);
 });

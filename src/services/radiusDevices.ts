@@ -253,8 +253,9 @@ function toDeviceRow(
     'session-time-left': isActive ? (rep?.session_time_left || '') : '',
     'bytes-in': String(rep?.bytes_in || 0),
     'bytes-out': String(rep?.bytes_out || 0),
-    'rx-rate': isActive ? (rep?.rx_rate || '0 bps') : '0 bps',
-    'tx-rate': isActive ? (rep?.tx_rate || '0 bps') : '0 bps',
+    // Per-device throughput is deliberately not part of this payload: the
+    // Devices tab no longer shows it (it lives in the device screen) and the
+    // poll repeats this row set every 2s, so the rates were pure traffic.
     'login-by': rep?.login_by || '',
     'is-active': isActive,
     state,

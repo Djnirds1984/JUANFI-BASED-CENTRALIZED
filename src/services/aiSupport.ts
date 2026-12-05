@@ -1,10 +1,37 @@
 import { getDb } from '../database';
 import { aiIsAvailable, geminiApiKey, getAiSettings, geminiModelPath } from './aiConfig';
-import { asksForHuman, guardReply, parseReplyJson, MAX_REPLY_CHARS, SAFE_FALLBACK_REPLY } from './aiGuard';
+import { asksForHuman, demandsAPerson, guardReply, parseReplyJson, MAX_REPLY_CHARS } from './aiGuard';
 import { buildSupportFacts, historyMinutesBought, runTool, TOOL_DECLARATIONS } from './aiTools';
 import type { SupportFacts } from './aiTools';
+import {
+  awaitingMachineAnswer,
+  coinActionFor,
+  coinChecksSent,
+  coinText,
+  customerNamedMachine,
+  isCoinInsertionComplaint,
+  noteCoinRefresh,
+  stillFailing,
+} from './coinTroubleshooting';
+import { copyLanguage, languageRule, replyLanguage } from './supportLanguage';
+import type { CopyLanguage, ReplyLanguage } from './supportLanguage';
 import { matchArticles } from './supportKb';
 import { SHOP_SERVICES } from './supportContent';
+import {
+  appendCustomerMessage,
+  askLinkStatusText,
+  askLinkText,
+  clearTicketLinkQuestion,
+  looksLikeNewProblem,
+  looksLikeSameProblem,
+  looksLikeStatusAsk,
+  openTicketForThread,
+  postThreadMessage,
+  setTicketLinkQuestion,
+  ticketForThread,
+  ticketLinkedText,
+  ticketStatusText,
+} from './supportTickets';
 
 /*
  * The responder itself.
@@ -27,7 +54,6 @@ const HISTORY_LIMIT = 8;
 const TOOL_ROUNDS = 2;
 const REQUEST_TIMEOUT_MS = 20_000;
 const BOT_REPLIES_PER_HOUR = 12;
-const HUMAN_HOLD_MINUTES = 30;
 const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta';
 
 /** Threads with a reply in flight - the portal uses this for its typing dots. */
@@ -50,11 +76,17 @@ export function resumeIdleThreads(limit = 20): number {
   try {
     const db = getDb();
     const rows = db.prepare(
-      `SELECT id FROM chat_threads
-       WHERE ai_enabled = 1 AND ai_state = 'paused'
-         AND (ai_paused_until IS NULL OR ai_paused_until <= datetime('now'))
-         AND last_message_at >= datetime('now', '-12 hours')
-       ORDER BY last_message_at DESC LIMIT ?`,
+      `SELECT t.id FROM chat_threads t
+       WHERE t.ai_enabled = 1 AND t.ai_state = 'paused'
+         AND (t.ai_paused_until IS NULL OR t.ai_paused_until <= datetime('now'))
+         AND t.last_message_at >= datetime('now', '-12 hours')
+         -- A thread with an open report belongs to an admin's desk. No restart
+         -- and no expired timer may wake the troubleshooting prompt over it.
+         AND NOT EXISTS (
+           SELECT 1 FROM support_tickets k
+           WHERE k.thread_id = t.id AND k.status IN ('open', 'working', 'waiting_customer')
+         )
+       ORDER BY t.last_message_at DESC LIMIT ?`,
     ).all(limit) as any[];
     for (const row of rows) queueReply(Number(row.id));
     return rows.length;
@@ -119,27 +151,43 @@ export function insertBotMessage(thread: any, body: string, meta: BotMessageMeta
 /**
  * Hand the thread to the admin.
  *
- * `paused_until` matters: without it, the customer's next message would wake the
- * bot again and it would answer over the admin who is already typing.
+ * A hand-off is now a report, not a pause: the customer is answered with a
+ * report number (the ticket service posts that acknowledgement itself) and the
+ * admin finds a row in the queue instead of a timer that expires. The pause
+ * therefore has NO deadline - there is nothing left to expire, and the thread
+ * only comes back to the full responder when the report is resolved or closed.
  */
 export function escalateThread(threadId: number, reason: string, summary = ''): void {
   const db = getDb();
   const id = Number(threadId);
   if (!Number.isFinite(id) || id <= 0) return;
+  const thread = db.prepare('SELECT * FROM chat_threads WHERE id = ?').get(id) as any;
+  if (!thread) return;
   const note = String(summary || reason || 'Needs a human').slice(0, 300);
+
+  // Opens the report, or touches the one this conversation already has, so two
+  // hand-offs can never leave two reports behind for the same customer.
+  const opened = openTicketForThread(thread, {
+    subject: String(reason || 'Customer needs help'),
+    summary: note,
+    openedBy: 'bot',
+  });
+
   db.prepare(
     `UPDATE chat_threads
      SET ai_state = 'paused',
-         ai_paused_until = datetime('now', ?),
+         ai_paused_until = NULL,
          ai_summary = ?,
          unread_admin = unread_admin + 1
      WHERE id = ?`,
-  ).run(`+${HUMAN_HOLD_MINUTES} minutes`, note, id);
-  console.log(`ai-support: thread ${id} handed to admin (${note})`);
+  ).run(note, id);
+  console.log(
+    `ai-support: thread ${id} handed to admin as report #${opened.ticket?.id} (${note})`,
+  );
 }
 
 /** The model's own view of the device: numbers and flags, no identifiers. */
-function factsForPrompt(facts: SupportFacts): Record<string, any> {
+function factsForPrompt(facts: SupportFacts, extra: Record<string, any> = {}): Record<string, any> {
   const history = facts.history;
   const date = (value: string | null) => (value ? String(value).slice(0, 10) : null);
   return {
@@ -181,15 +229,11 @@ function factsForPrompt(facts: SupportFacts): Record<string, any> {
           wallet_balance: history.walletBalance,
         }
       : null,
+    ...extra,
   };
 }
 
-function systemPrompt(language: string): string {
-  const languageRule = language === 'fil'
-    ? '1. Always reply in Tagalog or Taglish, even if the customer writes in English.'
-    : language === 'en'
-      ? '1. Always reply in simple English, even if the customer writes in Tagalog.'
-      : '1. Reply in the language the customer used: Tagalog or Taglish for Tagalog, English for English.';
+function systemPrompt(language: ReplyLanguage, checksSent = 0): string {
   return [
     'You are the front-desk support assistant of a coin-operated WiFi shop (a Filipino pisonet).',
     'You chat with a customer who is standing in the shop, inside the shop\'s own WiFi portal.',
@@ -238,11 +282,27 @@ function systemPrompt(language: string): string {
     '    will check the machine), or none found (staff must check the coin box). Never promise a',
     '    credit before you have the result. Never argue and never guess; if the records really do',
     '    not explain it, say that staff will check.',
-    '12. Call escalate_to_admin only when: the customer asks to speak to a person; the customer',
+    '12. COINS ARE TROUBLESHOT HERE, NOT HANDED OVER. When the customer says the coins will not go',
+    '    in or no time was added ("dili maka-hulog", "hindi pumapasok ang barya", "walang',
+    '    nadagdag"), do not open a report and do not call escalate_to_admin yet. Work through this',
+    '    in their language:',
+    '    a. If "place" in DEVICE FACTS is null, ask which PisoWiFi machine or vendo number they are',
+    '       using, or for a landmark near the box. Asking is the answer - nothing is filed for it.',
+    '    b. Ask whether the light on the coin slot is on, whether they pressed INSERT COIN on the',
+    '       screen before dropping the coin, and whether they tried a clean, flat 1, 5 or 10 peso',
+    '       coin. These three ARE the checklist; do not pile on other tips.',
+    '    c. A report is right only when the light is on, INSERT COIN was pressed and coins still do',
+    '       not register after a second try, or when coin_machine.online is false - an offline box',
+    '       belongs to the admin at once.',
+    '    d. Never say the admin was alerted, or that a report was opened, unless a tool result says',
+    '       it did. Never promise a refund or free minutes.',
+    `    This conversation has already been given the coin checklist ${checksSent} time(s). After`,
+    '    two, a report is the right answer.',
+    '13. Call escalate_to_admin only when: the customer asks to speak to a person; the customer',
     '    demands a refund or rejects the records you showed; the customer is abusive; the',
     '    question is about their own PPPoE bill or account; or you checked everything and still',
-    '    cannot explain the problem. A handover moves the chat to staff for 30 minutes; after',
-    '    that the customer is yours again, so keep the summary short.',
+    '    cannot explain the problem. A handover opens a report and the chat stays with staff until',
+    '    that report is resolved, so the customer is never dropped - keep the summary short.',
     '',
     'ALWAYS answer with a single JSON object and nothing else:',
     '{"reply":"<message to the customer>","action_taken":"<tool you used or empty>","need_human":true|false}',
@@ -312,6 +372,10 @@ function countBotRepliesLastHour(db: any, threadId: number): number {
  */
 function botMayAnswer(db: any, thread: any): boolean {
   if (Number(thread.ai_enabled) !== 1) return false;
+  // An open report is a human's desk. This is the fix for the dropped-chat
+  // complaint: no expired hold can wake the troubleshooting prompt over an
+  // admin who is already working the case.
+  if (ticketForThread(thread.id)) return false;
   const state = String(thread.ai_state || 'bot');
   if (state === 'human') return false;
   if (state !== 'paused') return true;
@@ -328,12 +392,370 @@ function botMayAnswer(db: any, thread: any): boolean {
 }
 
 /**
+ * The one prompt that runs while a report is open.
+ *
+ * Deliberately smaller than the front-desk prompt: no DEVICE FACTS, no tools,
+ * no fix loop. The admin owns the repair; all the model may do is answer the
+ * customer's actual question from the shop's own articles - the user's choice
+ * of "real answer, no tools" - so it can never contradict work already done.
+ */
+function ticketAnswerPrompt(language: ReplyLanguage, ticketId: number): string {
+  return [
+    'You are the front-desk support assistant of a coin-operated WiFi shop (a Filipino pisonet).',
+    `The customer already has report #${ticketId} open with our staff. Staff are the ones who will fix it.`,
+    '',
+    'RULES THAT CANNOT BE BROKEN:',
+    languageRule,
+    '2. Answer ONLY the question the customer just asked, in at most two short sentences. Plain text, no lists, no markdown.',
+    `3. Name "report #${ticketId}" in the answer, so the customer knows it is not forgotten.`,
+    '4. You are not the one handling the report and you are not fixing anything here. Never say you will check,',
+    '   fix, credit, refund or change anything, and never describe what the staff are doing step by step.',
+    '5. Answer from SHOP SERVICES and SHOP HELP ARTICLES only. If they do not cover it, say the staff will',
+    '   check it on the report. Never guess, never invent a status, a date, an amount or a promise.',
+    '6. Never offer free time, extra minutes, discounts or refunds, and never ask for a password or a used voucher code.',
+    '7. Never mention software, servers, file names, settings, addresses, databases or how the system is built.',
+    '',
+    'Reply with the customer-facing sentences only.',
+  ].join('\n');
+}
+
+/**
+ * A real answer over an open report, from the shop's articles only.
+ *
+ * `tools` is deliberately absent from the request: the model cannot run a fix
+ * or open another escalation over an admin's report. An answer that trips
+ * aiGuard is dropped whole ('' is returned), and the caller then speaks the
+ * status + question line instead.
+ */
+async function answerFromArticles(text: string, ticketId: number, language: ReplyLanguage): Promise<string> {
+  const value = String(text || '').trim();
+  if (!value) return '';
+  const settings = getAiSettings();
+  const articles = matchArticles(value, 3);
+  const block = [
+    'WHAT THIS SHOP SELLS:',
+    ...SHOP_SERVICES.map((line) => `- ${line}`),
+    '',
+    'SHOP HELP ARTICLES:',
+    articles.length
+      ? articles.map((article) => `- ${article.title}: ${article.answer}`).join('\n')
+      : '- (none)',
+    '',
+    'CUSTOMER MESSAGE:',
+    value,
+  ].join('\n');
+
+  try {
+    const data = await callGemini(settings.model, {
+      systemInstruction: { parts: [{ text: ticketAnswerPrompt(language, ticketId) }] },
+      contents: [{ role: 'user', parts: [{ text: block }] }],
+      generationConfig: { temperature: 0.3, maxOutputTokens: 220 },
+    });
+    const raw = partsOf(data).map((part) => String(part.text || '')).join('').trim();
+    const answer = parseReplyJson(raw).reply;
+    const verdict = guardReply(answer);
+    if (!verdict.ok) {
+      console.warn(`ai-support: article answer blocked for report #${ticketId} (${verdict.reason})`);
+      return '';
+    }
+    return verdict.text;
+  } catch (error: any) {
+    console.error(`ai-support: could not answer over report #${ticketId}:`, error?.message || error);
+    return '';
+  }
+}
+
+/** A short reply that answers our question instead of asking one of its own. */
+function looksLikeAYesOrNo(text: string): boolean {
+  const value = String(text || '').trim();
+  if (!value) return true;
+  const words = value.split(/\s+/).filter(Boolean);
+  if (words.length <= 3) return true;
+  return words.length <= 6 && /^(hindi|oo|opo|wala|meron|ayaw|baka|ewan|depende)\b/i.test(value);
+}
+
+/**
+ * The answer for a conversation that already has a report.
+ *
+ * The customer is never dropped: the model answers the actual question from
+ * the shop's own articles, with no tools and no device facts, and every reply
+ * names the report they are waiting on. What it may NOT do is file the message:
+ * a report is an admin's work, so the responder asks whether this is still
+ * about the open report or a new problem - and only the customer's answer adds
+ * the text to a report (or opens a second one).
+ */
+async function answerOverTicket(thread: any, ticket: any, last: any): Promise<void> {
+  const db = getDb();
+  if (Number(thread.ai_enabled) !== 1) return;
+  // A staff member's typed reply owns the conversation. The responder may still
+  // post a status change (that is admin-triggered code, not chat), but it must
+  // not answer over the person who is already typing.
+  if (String(thread.ai_state || 'bot') === 'human') return;
+  if (last.sender !== 'user') return;
+
+  const text = String(last.body || '').trim();
+  if (!last.image_path && !text) return;
+
+  // The same language choice as the front desk: the customer's own words, with
+  // the shop setting as the fallback (services/supportLanguage.ts).
+  const settings = getAiSettings();
+  const language = replyLanguage(settings.language, `${ticket.pending_text || ''}\n${text}`);
+
+  const pending = String(ticket.pending_text || '').trim();
+  const said = last.image_path ? '[photo]' : text;
+  // One message carries both parts. The answer is trimmed so the question that
+  // follows it can never be cut off by the message length cap.
+  const withQuestion = (answer: string): string => (answer
+    ? `${answer.slice(0, 620).trim()}\n\n${askLinkText(ticket.id)}`
+    : askLinkStatusText(ticket));
+
+  // 1. The customer is answering "same report, or a new problem?".
+  if (Number(ticket.awaiting_link) === 1) {
+    // A status question is not an answer: answer it from the report and leave
+    // the pending message where it is.
+    if (!last.image_path && looksLikeStatusAsk(text)) {
+      postThreadMessage(thread.id, ticketStatusText(ticket), { ticket: ticket.id, ticketStatus: ticket.status });
+      return;
+    }
+
+    if (looksLikeNewProblem(said)) {
+      const opened = openTicketForThread(thread, {
+        split: true,
+        subject: `Bagong problema: ${previewFor(pending || said)}`,
+        summary: [pending, said].filter(Boolean).join('\n'),
+        openedBy: 'bot',
+      });
+      clearTicketLinkQuestion(
+        ticket.id,
+        opened.created ? `customer confirmed a separate problem - report #${opened.ticket.id}` : '',
+      );
+      if (!opened.created) {
+        // The desk already holds the maximum open reports for this customer:
+        // the confirmed message goes on the newest one, acknowledged.
+        appendCustomerMessage(opened.ticket.id, [pending, said].filter(Boolean).join(' '));
+        postThreadMessage(thread.id, ticketLinkedText(opened.ticket.id), {
+          ticket: opened.ticket.id,
+          ticketStatus: opened.ticket.status,
+        });
+      }
+      return;
+    }
+
+    if (looksLikeSameProblem(said)) {
+      // The customer confirmed it: this is the first moment the text is filed.
+      appendCustomerMessage(ticket.id, pending || said);
+      clearTicketLinkQuestion(ticket.id, 'customer confirmed the message belongs here');
+      postThreadMessage(thread.id, ticketLinkedText(ticket.id), {
+        ticket: ticket.id,
+        ticketStatus: ticket.status,
+      });
+      return;
+    }
+
+    // A coin customer answers the checklist, not our question: "gihapon wala
+    // ang barya" is not the word "same", but it is the same problem said in
+    // the way people at a dead slot actually say it. Filing it is what they
+    // meant by answering at all.
+    if (!last.image_path && (isCoinInsertionComplaint(text) || stillFailing(text))) {
+      appendCustomerMessage(ticket.id, [pending, said].filter(Boolean).join('\n'));
+      clearTicketLinkQuestion(ticket.id, 'customer confirmed the coin problem continues');
+      postThreadMessage(thread.id, ticketLinkedText(ticket.id), {
+        ticket: ticket.id,
+        ticketStatus: ticket.status,
+      });
+      return;
+    }
+
+    // Not an answer this code can read. Nothing is filed. A short "hindi ko
+    // alam" gets the question once more; a real question is answered first.
+    const grown = [pending, said].filter(Boolean).join('\n');
+    if (last.image_path || looksLikeAYesOrNo(text)) {
+      setTicketLinkQuestion(ticket.id, grown);
+      postThreadMessage(thread.id, askLinkText(ticket.id), {
+        ticket: ticket.id,
+        ticketStatus: ticket.status,
+        link_question: true,
+      });
+      return;
+    }
+    if (countBotRepliesLastHour(db, thread.id) >= BOT_REPLIES_PER_HOUR) {
+      postThreadMessage(thread.id, ticketStatusText(ticket), { ticket: ticket.id, ticketStatus: ticket.status });
+      return;
+    }
+    const answer = await answerFromArticles(text, ticket.id, language);
+    setTicketLinkQuestion(ticket.id, grown);
+    postThreadMessage(thread.id, withQuestion(answer), {
+      ticket: ticket.id,
+      ticketStatus: ticket.status,
+      link_question: true,
+    });
+    return;
+  }
+
+  // 2. "Anong balita?" is answered from the report's own status, and files
+  //    nothing - the question is about the report, not new information.
+  if (!last.image_path && looksLikeStatusAsk(text)) {
+    postThreadMessage(thread.id, ticketStatusText(ticket), { ticket: ticket.id, ticketStatus: ticket.status });
+    return;
+  }
+
+  // 3. Over the hourly budget the responder stops answering in its own words,
+  //    but the customer is still told where the report stands. Silence was the
+  //    old failure mode.
+  if (countBotRepliesLastHour(db, thread.id) >= BOT_REPLIES_PER_HOUR) {
+    postThreadMessage(thread.id, ticketStatusText(ticket), { ticket: ticket.id, ticketStatus: ticket.status });
+    return;
+  }
+
+  // 4. A coin complaint is answered with the checklist itself, not with an
+  //    article: the slot, the INSERT COIN tap and the coin are the whole
+  //    answer, and the customer is standing at the machine while they read it.
+  //    The message is still held - the checklist is the answer to the slot,
+  //    not a reason to file anything - so the same/new question follows it.
+  if (!last.image_path
+    && (isCoinInsertionComplaint(text) || awaitingMachineAnswer(thread.id, Number(last.id)))) {
+    const languageForCopy = copyLanguage(settings.language, `${pending}\n${text}`);
+    const coin = await coinPlanOverReport(thread, text, languageForCopy);
+    if (coin) {
+      setTicketLinkQuestion(ticket.id, said);
+      postThreadMessage(thread.id, withQuestion(coin.text), {
+        ...coin.meta,
+        ticket: ticket.id,
+        ticketStatus: ticket.status,
+        link_question: true,
+      });
+      // Whatever the customer finds at the machine, the open portal re-reads it.
+      noteCoinRefresh(thread.id);
+      return;
+    }
+  }
+
+  // 5. Answer what they asked (articles only, no tools), then ask where the
+  //    message belongs. Nothing reaches the report until they answer.
+  const answer = last.image_path ? '' : await answerFromArticles(text, ticket.id, language);
+  setTicketLinkQuestion(ticket.id, said);
+  postThreadMessage(thread.id, withQuestion(answer), {
+    ticket: ticket.id,
+    ticketStatus: ticket.status,
+    link_question: true,
+  });
+}
+
+/** The customer's last few messages, for a report's one-line summary. */
+function recentCustomerText(db: any, threadId: number, limit = 4): string {
+  try {
+    const rows = db.prepare(
+      "SELECT body FROM chat_messages WHERE thread_id = ? AND sender = 'user' AND body <> '' ORDER BY id DESC LIMIT ?",
+    ).all(threadId, limit) as any[];
+    return rows.reverse().map((row) => String(row.body || '')).join(' / ').slice(0, 400);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * The coin-slot checklist, run before any hand-over.
+ *
+ * This is the user's pre-escalation rule in code: a customer feeding a slot is
+ * asked about the machine, the light, the INSERT COIN press and the coin before
+ * a report exists. Only an offline box (the customer cannot fix that) or a
+ * second failed attempt reaches staff. Returns true when it answered.
+ */
+async function handleCoinComplaint(thread: any, text: string, language: CopyLanguage): Promise<boolean> {
+  const facts = await buildSupportFacts(thread);
+  const checks = coinChecksSent(thread.id);
+  const action = coinActionFor({
+    complaint: true,
+    machineKnown: !!facts.vendo,
+    machineOnline: facts.coins ? facts.coins.online : null,
+    checks,
+    machineNamed: customerNamedMachine(thread.id),
+    still: stillFailing(text),
+  });
+  if (action === 'none') return false;
+
+  if (action === 'offline') {
+    // The box itself is down, so nothing the customer does can help: say so and
+    // open the report in the same breath.
+    postThreadMessage(thread.id, coinText('offline', language), { coinAlert: true });
+    escalateThread(thread.id, 'coin machine offline', [
+      `Coin machine offline${facts.vendo ? ` (${facts.vendo.name})` : ''}.`,
+      `Customer: ${text.slice(0, 200)}`,
+    ].join(' '));
+    return true;
+  }
+
+  if (action === 'report') {
+    // The checklist has been given and the customer says it still fails. The
+    // machine's name - ours or the customer's own - travels with the report, so
+    // staff know which box to open.
+    const said = recentCustomerText(getDb(), thread.id);
+    escalateThread(thread.id, 'coins still not registering', [
+      facts.vendo ? `Machine ${facts.vendo.name}.` : `Machine named by the customer: ${said.slice(0, 160)}.`,
+      `Coins still not registering after the checklist (${checks} sent).`,
+      `Customer: ${said.slice(0, 240)}`,
+    ].join(' '));
+    return true;
+  }
+
+  const key = action === 'ask_vendo' ? 'ask_vendo' : action === 'checklist' ? 'checklist' : 'retry';
+  postThreadMessage(
+    thread.id,
+    coinText(key, language),
+    action === 'ask_vendo' ? { coinAsk: true } : { coinCheck: true },
+  );
+  // The open portal, if it is, re-checks the slot now instead of on its next tick.
+  noteCoinRefresh(thread.id);
+  return true;
+}
+
+/**
+ * The checklist sentence for a conversation that already has a report.
+ *
+ * A report owns the hand-over, so nothing is opened here - but the machine
+ * question and the three checks still belong to the chat. Skipping them would
+ * send staff to a box whose slot was never armed, and leave the customer
+ * waiting for a walk-over that one tap on INSERT COIN would have prevented.
+ *
+ * Returns null when there is nothing to say: either the message is not about
+ * the slot, or the checklist has already failed and the report should carry
+ * the customer's words instead.
+ */
+async function coinPlanOverReport(
+  thread: any,
+  text: string,
+  language: CopyLanguage,
+): Promise<{ text: string; meta: Record<string, any> } | null> {
+  const facts = await buildSupportFacts(thread);
+  const action = coinActionFor({
+    complaint: true,
+    machineKnown: !!facts.vendo,
+    machineOnline: facts.coins ? facts.coins.online : null,
+    checks: coinChecksSent(thread.id),
+    machineNamed: customerNamedMachine(thread.id),
+    still: stillFailing(text),
+  });
+  if (action === 'none' || action === 'report') return null;
+
+  // An offline box is said in the same words as everywhere else: the report is
+  // already the alert, so "I told the admin" is true as written.
+  if (action === 'offline') return { text: coinText('offline', language), meta: { coinAlert: true } };
+
+  const key = action === 'ask_vendo' ? 'ask_vendo' : action === 'checklist' ? 'checklist' : 'retry';
+  return {
+    text: coinText(key, language),
+    meta: action === 'ask_vendo' ? { coinAsk: true } : { coinCheck: true },
+  };
+}
+
+/**
  * One reply for one thread.
  *
  * Every early return here is a deliberate "stay quiet": no key, operator off,
- * admin already owns the thread, hold still running, or the newest message is
- * not the customer's. Silence is safe - the customer is talking to a chat that
- * looks exactly like before the responder existed.
+ * admin already owns the thread, or the newest message is not the customer's.
+ * Silence is safe - except when a report is open, and that case is answered by
+ * answerOverTicket() before any of this: a real answer from the articles, then
+ * the question of whether the message belongs on the report at all.
  */
 async function respondToThread(threadId: number): Promise<void> {
   if (!aiIsAvailable()) return;
@@ -341,17 +763,26 @@ async function respondToThread(threadId: number): Promise<void> {
   const db = getDb();
   const thread = db.prepare('SELECT * FROM chat_threads WHERE id = ?').get(threadId) as any;
   if (!thread) return;
-  if (!botMayAnswer(db, thread)) return;
 
   const last = db.prepare(
     'SELECT id, sender, body, image_path FROM chat_messages WHERE thread_id = ? ORDER BY id DESC LIMIT 1',
   ).get(threadId) as any;
   if (!last) return;
+
+  // An open report owns this conversation. Checked before the hand-off rules so
+  // a customer asking for a person a second time is answered over their
+  // existing report instead of opening another one.
+  const openTicket = ticketForThread(threadId);
+  if (openTicket) {
+    await answerOverTicket(thread, openTicket, last);
+    return;
+  }
+
+  if (!botMayAnswer(db, thread)) return;
   if (last.sender !== 'user') return;
   if (last.image_path) {
-    // No vision in this version: a photo is a human's job, and saying so is
-    // better than guessing at a screenshot.
-    insertBotMessage(thread, 'Salamat sa picture! Ipapa-check ko ito sa staff namin, hintay lang po ng sagot dito.', { action: 'escalate' });
+    // No vision in this version: a photo is a human's job. The hand-off posts
+    // the report acknowledgement, so the customer gets a number, not silence.
     escalateThread(threadId, 'customer sent a photo', 'Photo needs a human look');
     return;
   }
@@ -359,19 +790,7 @@ async function respondToThread(threadId: number): Promise<void> {
   const text = String(last.body || '').trim();
   if (!text) return;
 
-  if (asksForHuman(text)) {
-    insertBotMessage(thread, 'Sige po, tatawagin ko na ang staff namin. Hintay lang po dito sa chat, sasagot sila agad.', { action: 'escalate' });
-    escalateThread(threadId, 'customer asked for a person', 'Customer asked for staff');
-    return;
-  }
-
-  if (countBotRepliesLastHour(db, threadId) >= BOT_REPLIES_PER_HOUR) {
-    escalateThread(threadId, 'reply budget reached', 'Too many automatic replies - needs staff');
-    return;
-  }
-
   const settings = getAiSettings();
-  const facts = await buildSupportFacts(thread);
   const historyRows = db.prepare(
     `SELECT sender, body FROM chat_messages WHERE thread_id = ? AND body <> '' ORDER BY id DESC LIMIT ?`,
   ).all(threadId, HISTORY_LIMIT) as any[];
@@ -380,6 +799,40 @@ async function respondToThread(threadId: number): Promise<void> {
     .filter((row) => row.sender === 'user')
     .map((row) => String(row.body || ''))
     .join('\n');
+  // The customer's own words decide between Cebuano, Tagalog and English; the
+  // shop's setting only fills in what the words do not say.
+  const language = replyLanguage(settings.language, `${recentUserText}\n${text}`);
+
+  // Somebody who asks FOR a person has already decided: no checklist stands in
+  // front of that request. Merely greeting "admin" is not that request.
+  if (demandsAPerson(text)) {
+    escalateThread(threadId, 'customer asked for a person', `Customer asked for staff: ${text.slice(0, 160)}`);
+    return;
+  }
+
+  // Coins are answered before a report exists at all: the machine, the light,
+  // the INSERT COIN press, the coin - and only a second failed attempt or an
+  // offline box reaches staff. "Machine 3, sa may tindahan" is not a coin
+  // complaint but it is the answer to our question, so it continues the flow.
+  if (isCoinInsertionComplaint(text) || awaitingMachineAnswer(threadId, Number(last.id))) {
+    const languageForCopy = copyLanguage(settings.language, `${recentUserText}\n${text}`);
+    if (await handleCoinComplaint(thread, text, languageForCopy)) return;
+  }
+
+  if (asksForHuman(text)) {
+    // The report acknowledgement replaces the old canned "I will call the
+    // staff" line: the customer gets a number they can quote back to us.
+    escalateThread(threadId, 'customer asked for a person', `Customer asked for staff: ${text.slice(0, 160)}`);
+    return;
+  }
+
+  if (countBotRepliesLastHour(db, threadId) >= BOT_REPLIES_PER_HOUR) {
+    escalateThread(threadId, 'reply budget reached', 'Too many automatic replies - needs staff');
+    return;
+  }
+
+  const facts = await buildSupportFacts(thread);
+  const checksSent = coinChecksSent(threadId);
   // The shop sells more than the words of one message: four articles cover a
   // question that mentions two things ("wallet ko at voucher") without pushing
   // the device facts out of a small model's attention.
@@ -390,7 +843,7 @@ async function respondToThread(threadId: number): Promise<void> {
     ...SHOP_SERVICES.map((line) => `- ${line}`),
     '',
     'DEVICE FACTS (current connection) and THIS CUSTOMER\'S OWN RECORDS:',
-    JSON.stringify(factsForPrompt(facts), null, 2),
+    JSON.stringify(factsForPrompt(facts, { coin_checklists_sent: checksSent }), null, 2),
     '',
     'SHOP HELP ARTICLES (answer from these when they fit):',
     articles.length
@@ -411,7 +864,7 @@ async function respondToThread(threadId: number): Promise<void> {
     maxFixesPerHour: settings.maxFixesPerHour,
     autofix: settings.autofix,
   };
-  const prompt = systemPrompt(settings.language);
+  const prompt = systemPrompt(language, checksSent);
   let answer = '';
   let escalate = false;
   let actionTaken = '';
@@ -510,8 +963,14 @@ async function respondToThread(threadId: number): Promise<void> {
   const verdict = guardReply(parsed.reply, { customerIp: facts.clientIp });
   if (!verdict.ok) {
     console.warn(`ai-support: reply blocked for thread ${threadId} (${verdict.reason})`);
-    insertBotMessage(thread, SAFE_FALLBACK_REPLY, { blocked: verdict.reason, action: 'escalate' });
-    escalateThread(threadId, `blocked reply (${verdict.reason})`, `Assistant reply blocked (${verdict.reason}) - needs staff`);
+    // The customer never sees the blocked sentence. The hand-off answers with a
+    // report number instead of the old generic apology, which told them nothing
+    // and left them with a chat that had gone quiet.
+    escalateThread(
+      threadId,
+      `blocked reply (${verdict.reason})`,
+      `Assistant reply blocked (${verdict.reason}) - needs staff`,
+    );
     return;
   }
 

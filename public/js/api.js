@@ -31,7 +31,10 @@ class ApiClient {
       headers,
     };
 
-    if (body && (method === 'POST' || method === 'PUT')) {
+    // Every method that carries a body sends it. PATCH was missing here, so a
+    // report status arrived at the server as an empty string and the panel said
+    // "Unknown report status" for a button the admin had just pressed.
+    if (body && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(method).toUpperCase())) {
       options.body = JSON.stringify(body);
     }
 
@@ -166,6 +169,11 @@ class ApiClient {
 
   async purgeLocalMacUsers(routerId) {
     return this.post(`/hotspot/router/${routerId}/purge-local-mac-users`);
+  }
+
+  // confirm=false only previews (server rolls the transaction back).
+  async purgeOldSessions(routerId, days = 1, confirm = false) {
+    return this.post(`/hotspot/router/${routerId}/purge-old-sessions`, { days, confirm });
   }
 
   async removeActiveConnection(routerId, activeId) {
@@ -328,6 +336,10 @@ class ApiClient {
 
   async deleteVoucher(routerId, voucherId) {
     return this.delete(`/vouchers/router/${routerId}/${voucherId}`);
+  }
+
+  async updateVoucher(routerId, voucherId, data) {
+    return this.put(`/vouchers/router/${routerId}/${voucherId}`, data);
   }
 
   async getMonitoringSummary() {
@@ -816,6 +828,15 @@ class ApiClient {
   async getChatUnread() { return this.get('/chat/unread'); }
   // Hand the thread to the responder, or take it back to a human.
   async setChatThreadAi(threadId, on) { return this.post(`/chat/threads/${threadId}/ai`, { on }); }
+
+  // --- Support report tickets (the record behind a hand-off) ---
+  async getSupportTickets(status = '') {
+    return this.get(`/chat/tickets${status ? `?status=${encodeURIComponent(status)}` : ''}`);
+  }
+  async getSupportTicket(id) { return this.get(`/chat/tickets/${id}`); }
+  async updateSupportTicket(id, payload) { return this.request('PATCH', `/chat/tickets/${id}`, payload); }
+  async createSupportTicket(payload) { return this.post('/chat/tickets', payload); }
+  async addSupportTicketNote(id, note) { return this.post(`/chat/tickets/${id}/note`, { note }); }
 
   // --- Support responder help articles ---
   async getSupportKb() { return this.get('/support-kb'); }

@@ -144,18 +144,27 @@ test('the redeem endpoint extends the live session the same way a coin does', ()
   assert.doesNotMatch(api, /comment: 'Voucher-redeem MAC user'/);
 });
 
-test('the connected panel carries its own voucher box', () => {
+test('the connected panel shows one orange voucher button that opens a modal', () => {
   const html = source('public/portal.html');
   const connected = html.slice(html.indexOf('id="connectedPanel"'), html.indexOf('id="coinModal"'));
-  assert.match(connected, /id="voucherInputConnected"/, 'voucher input lives in the connected panel');
-  assert.match(connected, /id="voucherApplyBtnConnected"/);
-  assert.match(connected, /ADD TIME WITH VOUCHER/);
+  assert.match(connected, /id="voucherOpenBtn"/, 'the panel keeps a single REDEEM VOUCHER button');
+  assert.match(connected, />REDEEM VOUCHER</);
+  assert.doesNotMatch(connected, /voucherInputConnected/, 'the inline field moved into the modal');
+  assert.match(html, /#voucherOpenBtn \{[^}]*#f59e0b/, 'the button is orange');
+
+  const modal = html.slice(html.indexOf('id="voucherModal"'), html.indexOf('id="promoModal"'));
+  assert.match(modal, /id="voucherInputModal"/, 'the code field lives in the modal');
+  assert.match(modal, /id="voucherCancelBtn"/);
+  assert.match(modal, /id="voucherRedeemBtn"/);
+  assert.match(modal, /border:2px solid #ef4444/, 'cancel is the small red button');
+  assert.match(modal, /#10b981/, 'redeem is the small green button');
+
   // The disconnected panel keeps its CONNECT flow untouched.
   const disconnected = html.slice(html.indexOf('id="disconnectedPanel"'), html.indexOf('id="connectedPanel"'));
   assert.match(disconnected, /id="voucherInput"/);
 });
 
-test('the connected voucher box redeems onto the device without re-login', () => {
+test('the voucher modal redeems onto the device without re-login', () => {
   const js = source('public/assets/js/portal.js');
   const start = js.indexOf('function applyVoucherConnected()');
   assert.ok(start > 0, 'applyVoucherConnected must exist');
@@ -164,5 +173,7 @@ test('the connected voucher box redeems onto the device without re-login', () =>
   assert.match(fn, /fetch\('\/api\/vouchers\/redeem'/);
   assert.match(fn, /showConnectedState\(res\.d\.remainingSeconds\)/);
   assert.doesNotMatch(fn, /doLogin\(/, 'the device is already online - do not submit a fresh login');
-  assert.match(js, /voucherConnectedBtn\.addEventListener\('click'/);
+  assert.match(fn, /hideModal\('voucherModal'\)/, 'the dialog closes once the code is accepted');
+  assert.match(js, /voucherRedeemBtnEl\.addEventListener\('click', function\(\) \{ applyVoucherConnected\(\); \}\)/);
+  assert.match(js, /voucherOpenBtn\.addEventListener\('click', function\(\) \{ openVoucherModal\(\); \}\)/);
 });

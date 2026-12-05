@@ -5,6 +5,16 @@ import { getDb } from '../database';
 import { authMiddleware } from '../middleware/auth';
 import { vendoCandidates, vendoForClient } from '../services/vendoRoster';
 import { aiPendingFor, queueReply } from '../services/aiSupport';
+import {
+  addTicketNote,
+  getTicket,
+  listTickets,
+  openTicketCount,
+  openTicketForThread,
+  setTicketStatus,
+  ticketCounts,
+  ticketForThread,
+} from '../services/supportTickets';
 import type { ClientVendo } from '../services/vendoRoster';
 import type { VendoCandidate } from '../services/vendoAutoSelect';
 
@@ -200,6 +210,10 @@ router.get('/thread', (req: Request, res: Response) => {
       .prepare("SELECT COUNT(*) AS n FROM chat_messages WHERE thread_id = ? AND sender <> 'user' AND read_by_user = 0")
       .get(thread.id) as any;
 
+    // The customer's own report, so the widget can say "Report #12 - with admin"
+    // without a second request. It rides the poll that already runs.
+    const ticket = ticketForThread(thread.id);
+
     res.json({
       thread: {
         id: thread.id,
@@ -207,7 +221,14 @@ router.get('/thread', (req: Request, res: Response) => {
         router_id: thread.router_id,
         ai_state: thread.ai_state,
         ai_paused_until: thread.ai_paused_until,
+        // Bumped when the responder asks about the coin slot. The widget wakes
+        // the portal page on a change, so a floating dialog that is already on
+        // screen re-reads the slot instead of waiting for its next tick.
+        coin_refresh: Number(thread.coin_refresh) || 0,
       },
+      ticket: ticket
+        ? { id: ticket.id, status: ticket.status, updated_at: ticket.updated_at, resolution: ticket.resolution }
+        : null,
       messages,
       unread: unread?.n || 0,
       // The widget draws typing dots while a reply is being written. This is
@@ -333,11 +354,18 @@ router.get('/threads', (_req: Request, res: Response) => {
     // Resolve the roster once, then place every thread on its network so the
     // inbox can answer "which sub-vendo is this customer standing at?".
     const candidates = vendoCandidates();
+    // One extra query tells every row whether the conversation already has a
+    // report, which is what the ticket chip next to the AI chip shows.
+    const open = db.prepare(
+      `SELECT id, thread_id, status, subject FROM support_tickets
+       WHERE status IN ('open', 'working', 'waiting_customer')`,
+    ).all() as any[];
+    const byThread = new Map<number, any>(open.map((ticket) => [Number(ticket.thread_id), ticket]));
     res.json(threads.map((thread) => {
       const network = networkFor(thread, candidates);
       // client_ip is the lease to show: the stored one when the portal reported
       // it, otherwise the mirror/IP-keyed fallback the resolver found.
-      return { ...thread, client_ip: network.clientIp, vendo: network.vendo };
+      return { ...thread, client_ip: network.clientIp, vendo: network.vendo, ticket: byThread.get(thread.id) || null };
     }));
   } catch (error: any) {
     console.error('Chat threads error:', error);
@@ -490,9 +518,127 @@ router.get('/unread', (_req: Request, res: Response) => {
     const last = db
       .prepare("SELECT COALESCE(MAX(id), 0) AS last_id FROM chat_messages WHERE sender = 'user'")
       .get() as any;
-    res.json({ unread: row?.unread || 0, last_id: last?.last_id || 0 });
+    // Reports somebody still has to finish. The nav badge and the Reports tab
+    // read this from the poller that already runs every few seconds.
+    res.json({ unread: row?.unread || 0, last_id: last?.last_id || 0, openTickets: openTicketCount() });
   } catch (error: any) {
     console.error('Chat unread error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ---- Report tickets -------------------------------------------------------
+
+/**
+ * Who did it, for the report's timeline. The username, never the token: an
+ * audit line that says "admin:maria" is worth something, "admin" is not.
+ */
+function actorOf(req: Request): string {
+  const who = req.user && req.user.username ? String(req.user.username) : 'admin';
+  return `admin:${who}`.slice(0, 60);
+}
+
+function limitOf(raw: unknown): number {
+  const n = parseInt(String(raw ?? ''), 10);
+  return Number.isFinite(n) && n > 0 ? n : 100;
+}
+
+router.get('/tickets', (req: Request, res: Response) => {
+  try {
+    const tickets = listTickets({
+      status: String(req.query.status || ''),
+      limit: limitOf(req.query.limit),
+    });
+    res.json({ tickets, counts: ticketCounts() });
+  } catch (error: any) {
+    console.error('Ticket list error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.get('/tickets/:id', (req: Request, res: Response) => {
+  try {
+    const ticket = getTicket(parseInt(req.params.id, 10));
+    if (!ticket) {
+      res.status(404).json({ error: 'Report not found' });
+      return;
+    }
+    res.json(ticket);
+  } catch (error: any) {
+    console.error('Ticket detail error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.patch('/tickets/:id', (req: Request, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const result = setTicketStatus(id, String(req.body?.status || ''), {
+      resolution: req.body?.resolution,
+      note: req.body?.note,
+      assignedTo: req.body?.assignedTo,
+      actor: actorOf(req),
+    });
+    if (!result.ok) {
+      // A missing report is a 404; an illegal move is the admin's mistake and
+      // says so, instead of a bare 400 the panel cannot explain.
+      const status = result.error === 'not-found' ? 404 : 400;
+      res.status(status).json({ error: result.reason, code: result.error });
+      return;
+    }
+    res.json({ ticket: getTicket(id), message: result.message || '', counts: ticketCounts() });
+  } catch (error: any) {
+    console.error('Ticket update error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Opening a report by hand: a customer on the phone or at the counter, whose
+// complaint never went through the portal chat.
+router.post('/tickets', (req: Request, res: Response) => {
+  try {
+    const threadId = parseInt(String(req.body?.threadId || ''), 10);
+    const thread = Number.isFinite(threadId) && threadId > 0
+      ? getDb().prepare('SELECT * FROM chat_threads WHERE id = ?').get(threadId) as any
+      : null;
+    if (!thread) {
+      res.status(404).json({ error: 'Conversation not found' });
+      return;
+    }
+    const opened = openTicketForThread(thread, {
+      subject: req.body?.subject,
+      summary: req.body?.summary,
+      category: req.body?.category,
+      priority: req.body?.priority,
+      openedBy: actorOf(req),
+    });
+    res.status(opened.created ? 201 : 200).json({
+      ticket: getTicket(opened.ticket?.id),
+      created: opened.created,
+      counts: ticketCounts(),
+    });
+  } catch (error: any) {
+    console.error('Ticket create error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// An internal remark on the report. Never posted into the customer's chat.
+router.post('/tickets/:id/note', (req: Request, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const note = String(req.body?.note || '').trim();
+    if (!note) {
+      res.status(400).json({ error: 'Write a note first' });
+      return;
+    }
+    if (!addTicketNote(id, note, actorOf(req))) {
+      res.status(404).json({ error: 'Report not found' });
+      return;
+    }
+    res.json({ ok: true, ticket: getTicket(id) });
+  } catch (error: any) {
+    console.error('Ticket note error:', error);
     res.status(500).json({ error: error.message });
   }
 });

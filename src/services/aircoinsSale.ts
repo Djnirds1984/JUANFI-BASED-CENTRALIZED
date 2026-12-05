@@ -334,7 +334,10 @@ export async function creditAirCoinsTime(
         ).run(macNoColon, base.minutes, macNoColon, claimThreadId, base.minutes, claimSaleId);
         if (Number(claimed.changes) !== 1) throw new Error('claim-taken');
       }
-      return creditMacAccount(db, routerId, macNoColon, base.minutes, authMode);
+      return creditMacAccount(db, routerId, macNoColon, base.minutes, authMode, {
+        txnId,
+        source: 'coin',
+      });
     })();
 
     bindMacToken(routerId, macNoColon, accountUsername, expiryAt);

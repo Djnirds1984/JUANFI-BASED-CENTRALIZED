@@ -150,6 +150,13 @@ export function initializeDatabase(): void {
       used_mac TEXT NOT NULL DEFAULT '',
       used_hostname TEXT NOT NULL DEFAULT '',
       expires_at TEXT,
+      -- What the voucher grants when it is redeemed:
+      --   pausable   - the customer may freeze the clock, so the time carries a
+      --                deadline (validity_minutes) it must be used inside.
+      --   consumable - no pause: once redeemed the clock runs until the time is
+      --                spent, online or not, and it never expires.
+      voucher_rule TEXT NOT NULL DEFAULT 'pausable',
+      validity_minutes INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (router_id) REFERENCES routers(id) ON DELETE CASCADE
     );
@@ -224,6 +231,30 @@ export function initializeDatabase(): void {
       expires_at TEXT
       -- No FK on router_id: the portal can't know the controller's router id
       -- and defaults to 1; router_id is only used for admin grouping.
+    );
+
+    -- One row per coin transaction: its minutes and its own Validity Period
+    -- clock. hotspot_users.expiry_at is derived from these (now + the live
+    -- seconds) and the oldest lot is burned first, so a purchase that is never
+    -- used is closed on its own deadline instead of extending later purchases.
+    CREATE TABLE IF NOT EXISTS time_lots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      router_id INTEGER NOT NULL,
+      username TEXT NOT NULL,
+      txn_id TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'coin',
+      -- 'pausable' (may be frozen) or 'consumable' (burns until spent). While a
+      -- consumable lot is live the account cannot be paused, manually or by the
+      -- offline auto-pause.
+      rule TEXT NOT NULL DEFAULT 'pausable',
+      minutes INTEGER NOT NULL DEFAULT 0,
+      seconds_left INTEGER NOT NULL DEFAULT 0,
+      validity_seconds INTEGER NOT NULL DEFAULT 0,
+      state TEXT NOT NULL DEFAULT 'queued',
+      starts_at TEXT,
+      expires_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS device_macs (
@@ -321,6 +352,9 @@ export function initializeDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_radius_sessions_router ON radius_sessions(router_id, status);
     CREATE INDEX IF NOT EXISTS idx_radius_sessions_user ON radius_sessions(username);
     CREATE INDEX IF NOT EXISTS idx_radius_sessions_sid ON radius_sessions(session_id);
+    -- The RADIUS page stats count today's sessions; without this the count scans
+    -- the whole accounting table, which grows by ~1.5k rows a day on a busy shop.
+    CREATE INDEX IF NOT EXISTS idx_radius_sessions_router_started ON radius_sessions(router_id, started_at);
 
     CREATE INDEX IF NOT EXISTS idx_hotspot_users_router ON hotspot_users(router_id);
     CREATE INDEX IF NOT EXISTS idx_vouchers_router ON vouchers(router_id);
@@ -330,7 +364,9 @@ export function initializeDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_active_devices_router ON active_devices(router_id, status);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_active_devices_mac ON active_devices(router_id, mac_address) WHERE mac_address <> '';
     CREATE UNIQUE INDEX IF NOT EXISTS idx_device_sessions_mac ON device_sessions(router_id, mac_address) WHERE mac_address <> '';
+    CREATE INDEX IF NOT EXISTS idx_time_lots_account ON time_lots(router_id, username, state);
     CREATE INDEX IF NOT EXISTS idx_device_sessions_username ON device_sessions(username);
+    CREATE INDEX IF NOT EXISTS idx_device_sessions_router_seen ON device_sessions(router_id, is_online, last_seen);
     CREATE INDEX IF NOT EXISTS idx_device_macs_username ON device_macs(username);
     CREATE INDEX IF NOT EXISTS idx_session_bindings_session ON session_bindings(session_id);
     CREATE INDEX IF NOT EXISTS idx_radius_clients_router ON radius_clients(router_id);
@@ -490,6 +526,9 @@ export function initializeDatabase(): void {
       ai_turns INTEGER NOT NULL DEFAULT 0,
       ai_summary TEXT NOT NULL DEFAULT '',
       ai_last_at TEXT,
+      -- Bumped when the responder asks the customer to look at the coin slot:
+      -- the open portal page polls this and re-checks the slot right away.
+      coin_refresh INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(mac, router_id)
     );
@@ -513,6 +552,75 @@ export function initializeDatabase(): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_chat_messages_thread ON chat_messages(thread_id, id);
+
+    -- A REPORT TICKET: the unit of work behind a hand-over.
+    --
+    -- A hand-off used to pause the thread for 30 minutes with nothing written
+    -- down, so nobody could say what was asked, what was done or whether it was
+    -- ever answered. A ticket is that record: it is opened by the responder (or
+    -- by an admin taking a phone call), it is what the customer is answered
+    -- with, and every status change is spoken back into the thread.
+    --
+    -- A conversation may carry more than one active report: the responder
+    -- asks the customer first, and only a confirmed NEW problem opens a
+    -- second one. The responder itself still keeps the automatic hand-off on
+    -- the report that is already open.
+    CREATE TABLE IF NOT EXISTS support_tickets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      thread_id INTEGER NOT NULL,
+      router_id INTEGER NOT NULL DEFAULT 0,
+      mac TEXT NOT NULL DEFAULT '',
+      client_ip TEXT NOT NULL DEFAULT '',
+      vendo_device_id INTEGER NOT NULL DEFAULT 0,
+      vendo_name TEXT NOT NULL DEFAULT '',
+      -- Short reason, admin-facing.
+      subject TEXT NOT NULL DEFAULT '',
+      -- What the customer asked, plus every later message they sent while the
+      -- report was open (the admin reads this instead of scrolling the chat).
+      summary TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'other',
+      priority TEXT NOT NULL DEFAULT 'normal',
+      -- open | working | waiting_customer | resolved | closed
+      status TEXT NOT NULL DEFAULT 'open',
+      resolution TEXT NOT NULL DEFAULT '',
+      opened_by TEXT NOT NULL DEFAULT 'bot',
+      assigned_to TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      resolved_at TEXT,
+      -- The report this one continues, when a customer writes again after a
+      -- resolution: the same conversation, a new piece of work.
+      reopened_from INTEGER NOT NULL DEFAULT 0,
+      -- While the responder has asked "is this still report #N, or a new
+      -- problem?" the customer's message waits here instead of being added to
+      -- the report by itself. It is filed only when they answer.
+      awaiting_link INTEGER NOT NULL DEFAULT 0,
+      pending_text TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (thread_id) REFERENCES chat_threads(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS support_ticket_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket_id INTEGER NOT NULL,
+      from_status TEXT NOT NULL DEFAULT '',
+      to_status TEXT NOT NULL DEFAULT '',
+      -- bot | admin:<username> | system
+      actor TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (ticket_id) REFERENCES support_tickets(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_thread ON support_tickets(thread_id, status);
+
+    -- The old rule was "one open report per conversation", enforced by a
+    -- partial unique index. The customer is now asked whether a new message
+    -- belongs to the open report or is a separate problem, and answering "new"
+    -- opens a second report - so the index has to go. The responder still
+    -- keeps the automatic path on a single report, and the cap in
+    -- openTicketForThread() stops one conversation from piling them up.
+    DROP INDEX IF EXISTS idx_support_tickets_open;
 
     -- Audit trail of every action the support responder took on a device. It is
     -- also the rate-limit ledger: the hourly caps are counted from here, so a
@@ -919,6 +1027,24 @@ export function initializeDatabase(): void {
   db.exec('CREATE INDEX IF NOT EXISTS idx_aircoins_sales_session ON aircoins_sales(session_id)');
   mergeBatchedCoinSales(db);
 
+  // The responder now asks "same report or a new problem?" before it files a
+  // customer's message, so a report carries that pending question and the text
+  // it is about. Existing boxes gain the columns instead of being recreated.
+  const ticketCols = db.prepare("PRAGMA table_info('support_tickets')").all() as any[];
+  if (ticketCols.length && !ticketCols.some((c: any) => c.name === 'awaiting_link')) {
+    db.exec('ALTER TABLE support_tickets ADD COLUMN awaiting_link INTEGER NOT NULL DEFAULT 0');
+  }
+  if (ticketCols.length && !ticketCols.some((c: any) => c.name === 'pending_text')) {
+    db.exec("ALTER TABLE support_tickets ADD COLUMN pending_text TEXT NOT NULL DEFAULT ''");
+  }
+
+  // The coin checklist nudges the customer's own portal page to re-check the
+  // slot (see services/coinTroubleshooting.ts). Existing boxes gain the counter.
+  const threadCols = db.prepare("PRAGMA table_info('chat_threads')").all() as any[];
+  if (threadCols.length && !threadCols.some((c: any) => c.name === 'coin_refresh')) {
+    db.exec('ALTER TABLE chat_threads ADD COLUMN coin_refresh INTEGER NOT NULL DEFAULT 0');
+  }
+
   const payCols = db.prepare("PRAGMA table_info('payment_settings')").all() as any[];
   if (payCols.length && !payCols.some((c: any) => c.name === 'methods')) {
     db.exec("ALTER TABLE payment_settings ADD COLUMN methods TEXT NOT NULL DEFAULT 'qrph'");
@@ -1151,6 +1277,13 @@ export function initializeDatabase(): void {
   if (!hotspotUserCols.some((c: any) => c.name === 'grace_used_at')) {
     db.exec("ALTER TABLE hotspot_users ADD COLUMN grace_used_at TEXT");
   }
+  // Purchase stamp for the profile's Validity Period: unused paid minutes may
+  // not outlive `paid_started_at + validity_period`, and every top-up rewrites
+  // the stamp so the window restarts. Absent on older accounts, which then keep
+  // their unlimited window (nothing is retroactively deleted).
+  if (!hotspotUserCols.some((c: any) => c.name === 'paid_started_at')) {
+    db.exec("ALTER TABLE hotspot_users ADD COLUMN paid_started_at TEXT");
+  }
 
   const voucherCols2 = db.prepare("PRAGMA table_info('vouchers')").all() as any[];
   if (!voucherCols2.some((c: any) => c.name === 'radius_profile_id')) {
@@ -1166,6 +1299,22 @@ export function initializeDatabase(): void {
   }
   if (!voucherCols2.some((c: any) => c.name === 'used_hostname')) {
     db.exec("ALTER TABLE vouchers ADD COLUMN used_hostname TEXT NOT NULL DEFAULT ''");
+  }
+  // Voucher rule: pausable codes may be frozen by the customer, so their time
+  // carries the deadline below; consumable codes cannot be paused and simply
+  // burn until spent. Existing codes stay pausable (the behaviour they had).
+  if (!voucherCols2.some((c: any) => c.name === 'voucher_rule')) {
+    db.exec("ALTER TABLE vouchers ADD COLUMN voucher_rule TEXT NOT NULL DEFAULT 'pausable'");
+  }
+  if (!voucherCols2.some((c: any) => c.name === 'validity_minutes')) {
+    db.exec("ALTER TABLE vouchers ADD COLUMN validity_minutes INTEGER NOT NULL DEFAULT 0");
+  }
+
+  // Which purchase is allowed to be frozen. Lots written before the column
+  // existed are pausable, which is what every coin insert was until now.
+  const timeLotCols = db.prepare("PRAGMA table_info('time_lots')").all() as any[];
+  if (timeLotCols.length && !timeLotCols.some((c: any) => c.name === 'rule')) {
+    db.exec("ALTER TABLE time_lots ADD COLUMN rule TEXT NOT NULL DEFAULT 'pausable'");
   }
 
   // Chat threads created before the panel could see WHERE a customer is have no

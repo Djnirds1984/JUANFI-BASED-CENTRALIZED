@@ -43,6 +43,7 @@ const registry = require('../src/services/deviceRegistry');
 const walletService = require('../src/services/wallet');
 const { nodeMcuService } = require('../src/services/nodemcu');
 const { mikroTikService: mt } = require('../src/services/mikrotik');
+const { liveSeconds } = require('../src/services/timeLots');
 
 // One router, one time package (the wallet prices time off the GCash table), one
 // registered coin machine. The machine is deliberately NOT the address a phone
@@ -576,6 +577,12 @@ test('a purchase while the device is online extends that live session', async ()
     });
     assert.equal(funded.status, 200);
 
+    // One purchase at a time: only the purchase that is running now may be handed
+    // to the live session. Time the customer still had keeps running, the hour
+    // just paid waits in the queue and starts by itself when the running one is
+    // used up.
+    const before = liveSeconds(db, ROUTER_ID, 'AABBCCDDEE01');
+
     const buy = await call('/api/wallet/convert', {
       method: 'POST', token, body: { rateId: RATE_ID, mac: MAC_A, routerId: ROUTER_ID },
     });
@@ -585,7 +592,15 @@ test('a purchase while the device is online extends that live session', async ()
     assert.equal(coa[0].params.framedIp, '10.0.0.77', 'addressed by the client IP, not by session id');
     assert.equal(coa[0].params.username, 'AABBCCDDEE01');
     assert.equal(coa[0].params.uptimeSeconds, 600, 'the ten minutes already used are added back');
-    assert.ok(coa[0].params.remainingSeconds >= 3590, 'the device keeps the whole hour it bought');
+
+    const granted = coa[0].params.remainingSeconds;
+    assert.ok(granted >= 1, `the live session is never left with no time (got ${granted}s)`);
+    assert.ok(
+      before > 0 ? granted < 3600 : Math.abs(granted - 3600) <= 10,
+      `only the running purchase is granted (had ${before}s, granted ${granted}s)`,
+    );
+    const total = liveSeconds(db, ROUTER_ID, 'AABBCCDDEE01');
+    assert.ok(total >= before + 3590, `the hour just bought is in the ledger (${before}s -> ${total}s)`);
 
     assert.equal(accountBalance(account.id), 1000, 'and exactly one package was debited');
   } finally {

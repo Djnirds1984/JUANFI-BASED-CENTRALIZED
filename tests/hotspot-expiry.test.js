@@ -44,6 +44,7 @@ const {
   MAX_TRIAL_MINUTES,
 } = require('../src/services/trial');
 const { creditMacAccount } = require('../src/services/timeCredit');
+const { liveSeconds } = require('../src/services/timeLots');
 
 initializeDatabase();
 const db = getDb();
@@ -249,14 +250,20 @@ test('crediting time heals duplicate rows instead of shadowing them', () => {
   assert.equal(result.hadRemaining, false);
 });
 
-test('crediting stacks on the best duplicate row', () => {
+test('crediting stacks on the best duplicate row and queues the new purchase', () => {
   insertAccount({ username: 'AABBCCDDEE09', expiryAt: minutesFromNow(10) });
   insertAccount({ username: 'aa:bb:cc:dd:ee:09', expiryAt: '2026-11-24 10:00:00' });
 
   const result = creditMacAccount(db, 1, 'AABBCCDDEE09', 15, 'radius');
 
   assert.equal(result.hadRemaining, true, 'the 10 remaining minutes are not lost');
-  const expectedMs = Date.now() + 10 * 60 * 1000 + 15 * 60 * 1000;
+  // One purchase at a time: the router is granted the 10 minutes that are still
+  // running, and the 15 just paid wait in the queue for their turn.
+  const runningMs = Date.now() + 10 * 60 * 1000;
   const actualMs = Date.parse(result.expiryAt.replace(' ', 'T') + 'Z');
-  assert.ok(Math.abs(actualMs - expectedMs) < 60 * 1000, `got ${result.expiryAt}`);
+  assert.ok(Math.abs(actualMs - runningMs) < 60 * 1000, `got ${result.expiryAt}`);
+  // The legacy remainder is derived from expiry_at, so a sub-second floor can
+  // shave one second off; the 15 paid minutes are still all there.
+  const live = liveSeconds(db, 1, 'AABBCCDDEE09');
+  assert.ok(Math.abs(live - 25 * 60) <= 2, `nothing is lost, it is queued (got ${live})`);
 });

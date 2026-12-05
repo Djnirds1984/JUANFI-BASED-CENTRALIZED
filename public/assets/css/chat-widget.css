@@ -145,6 +145,57 @@
 }
 .chat-human-btn:hover { background: #f3e8fb; }
 
+/* The report this customer's problem became. A slim strip, not a new screen:
+   it rides the poll that already runs and disappears once it is resolved. */
+.chat-ticket-strip {
+	display: none;
+	align-items: flex-start;
+	gap: 8px;
+	padding: 8px 12px;
+	border-top: 1px solid #f1ecf6;
+	background: #fffbeb;
+	font-size: 11px;
+	color: #92400e;
+	line-height: 1.4;
+}
+.chat-ticket-strip.show { display: flex; }
+.chat-ticket-strip.working { background: #eff6ff; color: #1d4ed8; }
+.chat-ticket-strip.waiting_customer { background: #f5f3ff; color: #6d28d9; }
+.chat-ticket-strip.resolved { background: #f0fdf4; color: #15803d; }
+.chat-ticket-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: currentColor;
+	flex: 0 0 auto;
+	margin-top: 4px;
+}
+.chat-ticket-text { flex: 1; min-width: 0; }
+.chat-ticket-text strong { font-weight: 700; }
+.chat-ticket-resolution { margin-top: 3px; font-weight: 400; }
+.chat-ticket-dismiss {
+	background: none;
+	border: none;
+	color: inherit;
+	font-size: 16px;
+	line-height: 1;
+	cursor: pointer;
+	padding: 0 2px;
+	opacity: 0.6;
+	flex: 0 0 auto;
+}
+.chat-ticket-dismiss:hover { opacity: 1; }
+
+/* A message that came from the report rather than from ordinary chat. */
+.chat-ticket-tag {
+	font-size: 9.5px;
+	font-weight: 700;
+	letter-spacing: 0.03em;
+	text-transform: uppercase;
+	margin-top: 4px;
+	opacity: 0.75;
+}
+
 .chat-composer {
 	border-top: 1px solid #e9e4f0;
 	background: #fff;

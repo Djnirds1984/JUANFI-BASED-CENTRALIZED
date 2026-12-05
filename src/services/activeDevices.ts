@@ -1,6 +1,7 @@
 import { getDb } from '../database';
 import { mikroTikService } from './mikrotik';
 import { syncSessionsWithDevices, mikrotikTimeToSeconds } from './deviceSessions';
+import { advancePurchaseQueues } from './purchaseQueue';
 import { isRadiusRunning, sendCoASessionTimeout } from './radiusServer';
 import { listVendoAddresses } from './vendoConfig';
 import { isIP } from 'net';
@@ -901,6 +902,10 @@ export async function syncActiveDevicesOnce(): Promise<void> {
       syncActiveDevices(router.id, live);
       syncSessionsWithDevices(router.id, live);
       syncCoinInsertSessions(router.id, live);
+      // One purchase at a time: hand the next queued purchase to a session whose
+      // running one is about to end, so a coin drop behind a voucher starts on
+      // its own turn instead of being burned while it waits.
+      await advancePurchaseQueues(router.id, live);
     } catch (err) {
       console.error(`Active devices sync failed for router ${router.id}:`, (err as Error).message);
     }

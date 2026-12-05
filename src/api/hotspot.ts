@@ -5,6 +5,7 @@ import { syncActiveDevices, listActiveDevices, deleteActiveDevice, updateActiveD
   createActiveDevice, setActiveDeviceAccess, addActiveDeviceTime, DeviceError } from '../services/activeDevices';
 import { syncSessionsWithDevices, listSessions, deleteSession } from '../services/deviceSessions';
 import { listRadiusDevices, getRadiusDeviceDetail } from '../services/radiusDevices';
+import { purgeOldSessions } from '../services/sessionCleanup';
 import { authMiddleware } from '../middleware/auth';
 
 const router = Router();
@@ -266,6 +267,31 @@ router.post('/router/:routerId/purge-local-mac-users', async (req: Request, res:
     res.json({ message: `Removed ${removed} local device user(s) from the router`, removed, total: macUsers.length });
   } catch (error: any) {
     console.error('Purge local MAC users error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// RADIUS > Clean old sessions: drops finished accounting rows and stale device
+// mirror rows so the Devices tab stops loading a growing pile of history.
+// Without `confirm: true` the call only reports what it would remove (the purge
+// runs inside a transaction and is rolled back), so the UI can show real counts
+// in its confirmation prompt.
+router.post('/router/:routerId/purge-old-sessions', (req: Request, res: Response) => {
+  try {
+    const routerId = parseInt(req.params.routerId, 10);
+    const report = purgeOldSessions(routerId, {
+      days: req.body?.days,
+      confirm: req.body?.confirm === true,
+    });
+    const counted = `${report.total} old record${report.total === 1 ? '' : 's'} ` +
+      `(${report.radiusSessions} finished sessions, ${report.deviceSessions} idle tokens, ` +
+      `${report.devices} stale devices) older than ${report.days} day${report.days === 1 ? '' : 's'}`;
+    res.json({
+      ...report,
+      message: report.dryRun ? `Would remove ${counted}` : `Removed ${counted}`,
+    });
+  } catch (error: any) {
+    console.error('Purge old sessions error:', error);
     res.status(500).json({ error: error.message });
   }
 });

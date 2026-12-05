@@ -39,6 +39,9 @@ var topupMode = 'INTERNET';
 var isConnected = false;
 var isPaused = false;
 var remainingSeconds = 0;
+// False while a consumable purchase is live: that time cannot be frozen, so
+// the PAUSE button is not offered at all.
+var canPauseSession = true;
 var countdownTimer = null;
 var sessionSyncTimer = null;
 var sessionExpiresAt = null;
@@ -194,13 +197,18 @@ function setupEventListeners() {
 		isExtendMode = true;
 		insertBtnAction();
 	});
-	// Voucher top-up on an already running session. Guarded: portal.html is
-	// admin-editable and an older copy may not carry this block yet.
-	var voucherConnectedEl = document.getElementById('voucherInputConnected');
-	var voucherConnectedBtn = document.getElementById('voucherApplyBtnConnected');
-	if (voucherConnectedEl && voucherConnectedBtn) {
-		voucherConnectedBtn.addEventListener('click', function() { applyVoucherConnected(); });
-		voucherConnectedEl.addEventListener('keypress', function(e) {
+	// Voucher top-up on an already running session. The panel keeps ONE orange
+	// button; the code field, a small red CANCEL and a small green REDEEM live
+	// in `voucherModal` so the card stays short.
+	var voucherOpenBtn = document.getElementById('voucherOpenBtn');
+	if (voucherOpenBtn) voucherOpenBtn.addEventListener('click', function() { openVoucherModal(); });
+	var voucherRedeemBtnEl = document.getElementById('voucherRedeemBtn');
+	if (voucherRedeemBtnEl) voucherRedeemBtnEl.addEventListener('click', function() { applyVoucherConnected(); });
+	var voucherCancelBtnEl = document.getElementById('voucherCancelBtn');
+	if (voucherCancelBtnEl) voucherCancelBtnEl.addEventListener('click', function() { hideModal('voucherModal'); });
+	var voucherModalInputEl = document.getElementById('voucherInputModal');
+	if (voucherModalInputEl) {
+		voucherModalInputEl.addEventListener('keypress', function(e) {
 			if (e.key === 'Enter') applyVoucherConnected();
 		});
 	}
@@ -231,7 +239,7 @@ function setupEventListeners() {
 	});
 
 	// Modal backdrop close
-	['promoModal', 'chargingModal', 'eloadModal'].forEach(function(id) {
+	['promoModal', 'chargingModal', 'eloadModal', 'voucherModal'].forEach(function(id) {
 		document.getElementById(id).addEventListener('click', function(e) {
 			if (e.target === this) hideModal(id);
 		});
@@ -244,6 +252,7 @@ function showDisconnectedState() {
 	isPaused = false;
 	stopCountdown();
 	stopSessionSync();
+	renderLots(null);
 	document.getElementById('disconnectedPanel').style.display = '';
 	document.getElementById('connectedPanel').style.display = 'none';
 	document.getElementById('statusBadge').style.background = 'rgba(239, 68, 68, 0.1)';
@@ -296,19 +305,40 @@ function showPausedState(remaining) {
 	setPauseButton(true);
 
 	updateCountdownDisplay();
-	document.getElementById('expirationDisplay').textContent = 'Time frozen — press RESUME TIME to continue';
+	var frozen = document.getElementById('expirationDisplay');
+	if (frozen) frozen.textContent = 'Time frozen - press RESUME TIME';
 	startSessionSync();
 }
 
 // PAUSE TIME (amber) <-> RESUME TIME (green).
+// The rule belongs to the purchase that is RUNNING: consumable time cannot be
+// frozen (the code was sold without a pause), so there is no button to offer -
+// the server refuses /pause as well and a note explains why. Pausable time
+// keeps its PAUSE even while a consumable voucher waits in the queue.
 function setPauseButton(resumeMode) {
 	var btn = document.getElementById('pauseTimeBtn');
+	var note = document.getElementById('pauseNote');
 	if (!btn) return;
+	if (!canPauseSession) {
+		btn.style.display = 'none';
+		btn.disabled = true;
+		if (note) note.style.display = '';
+		return;
+	}
+	if (note) note.style.display = 'none';
+	btn.style.display = '';
 	btn.disabled = false;
 	btn.textContent = resumeMode ? 'RESUME TIME' : 'PAUSE TIME';
 	btn.style.background = resumeMode
 		? 'linear-gradient(135deg, #10b981, #059669)'
 		: 'linear-gradient(135deg, #f59e0b, #d97706)';
+}
+
+// check-session reports `canPause: false` only while the purchase that is
+// RUNNING is consumable. A queued consumable voucher does not count, and buying
+// more time under it cannot bring PAUSE back before its turn.
+function applyCanPause(data) {
+	canPauseSession = !(data && data.canPause === false);
 }
 
 function startCountdown() {
@@ -340,6 +370,8 @@ function syncSessionTime() {
 	fetch('/api/portal/check-session?mac=' + encodeURIComponent(mac) + '&routerId=' + encodeURIComponent(routerId))
 		.then(function(r) { return r.json(); })
 		.then(function(data) {
+			applyCanPause(data);
+			renderLots(data && data.lots);
 			if (data && data.paused && data.remainingSeconds > 0) {
 				// Auto-paused by the background sync (the device merely dropped
 				// off the router) - resume it, the customer never asked to pause.
@@ -384,16 +416,97 @@ function stopSessionSync() {
 }
 
 function updateCountdownDisplay() {
-	document.getElementById('timeRemainingDisplay').textContent = secondsToDhms(remainingSeconds);
-	if (sessionExpiresAt) {
-		var expDate = new Date(sessionExpiresAt);
-		var h = expDate.getHours();
-		var m = expDate.getMinutes();
-		var ampm = h >= 12 ? 'PM' : 'AM';
-		h = h % 12 || 12;
-		document.getElementById('expirationDisplay').textContent =
-			expDate.toLocaleDateString() + ' at ' + h + ':' + (m < 10 ? '0' : '') + m + ' ' + ampm;
+	var total = document.getElementById('timeRemainingDisplay');
+	if (total) total.textContent = secondsToDhms(remainingSeconds);
+	// The expiry rides inside the Time Remaining card (small line under the
+	// countdown), so the portal keeps one compact block instead of a second box.
+	var exp = document.getElementById('expirationDisplay');
+	if (exp) exp.textContent = sessionExpiresAt ? 'Expires ' + formatShortMs(sessionExpiresAt) : '';
+}
+
+// `12/8 2:15 PM` - compact enough for a small caption and the lot rows.
+function formatShortMs(ms) {
+	var value = Number(ms);
+	if (!isFinite(value) || value <= 0) return '';
+	var d = new Date(value);
+	var h = d.getHours();
+	var m = d.getMinutes();
+	var ampm = h >= 12 ? 'PM' : 'AM';
+	h = h % 12 || 12;
+	return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + h + ':' + (m < 10 ? '0' : '') + m + ' ' + ampm;
+}
+
+// ---- Purchase breakdown ----
+// The countdown above is the TOTAL of the customer's purchases. Each coin
+// insert is its own lot with its own 3-day window: the oldest one runs first,
+// a queued purchase only starts its clock when it becomes the active one.
+function escapeLotText(value) {
+	return String(value || '').replace(/[&<>"']/g, function(c) {
+		return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+	});
+}
+
+// Compact deadline for a UTC stamp coming from the API (`2026-12-08 06:15:22`).
+function formatLotShort(text) {
+	if (!text) return '';
+	var ms = new Date(String(text).replace(' ', 'T') + 'Z').getTime();
+	if (!isFinite(ms)) return String(text);
+	return formatShortMs(ms);
+}
+
+// Short span for a purchase or a remaining balance: `45m`, `2h`, `6h 24m`,
+// `1d`, `3d 4h`. Minutes alone are never shown above an hour and hours alone
+// never above a day.
+function shortSpan(seconds) {
+	var total = Math.max(0, Math.floor(Number(seconds) || 0));
+	var d = Math.floor(total / 86400);
+	var h = Math.floor((total % 86400) / 3600);
+	var m = Math.floor((total % 3600) / 60);
+	if (d > 0) return h > 0 ? d + 'd ' + h + 'h' : d + 'd';
+	if (h > 0) return m > 0 ? h + 'h ' + m + 'm' : h + 'h';
+	if (m > 0) return m + 'm';
+	return '<1m';
+}
+
+function renderLots(lots) {
+	var panel = document.getElementById('lotsPanel');
+	var list = document.getElementById('lotsList');
+	var title = document.getElementById('lotsTitle');
+	if (!panel || !list) return;
+	if (!Array.isArray(lots) || lots.length === 0) {
+		panel.style.display = 'none';
+		list.innerHTML = '';
+		return;
 	}
+	var html = '';
+	for (var i = 0; i < lots.length; i++) {
+		var lot = lots[i] || {};
+		var label = lot.source === 'voucher' ? 'Voucher'
+			: lot.source === 'wallet' ? 'Wallet'
+			: lot.source === 'trial' ? 'Trial'
+			: 'Coin';
+		// A coin transaction id is long (`TX-20261205-C2836D`); the tail is the
+		// part that tells two purchases apart, and the full id stays in the tooltip.
+		var ref = lot.txnId ? ' \u00b7 ' + escapeLotText(String(lot.txnId).slice(-6)) : '';
+		// A consumable purchase never freezes - say so on the row instead of
+		// showing a PAUSE button that the server would refuse.
+		var noPause = lot.rule === 'consumable' ? ' \u00b7 no pause' : '';
+		var state = lot.state === 'active'
+			? 'Running' + (lot.expiresAt ? ' \u00b7 ends ' + formatLotShort(lot.expiresAt) : '') + noPause
+			: 'Queued' + noPause;
+		html +=
+			'<div title="' + escapeLotText(lot.txnId || label) + '" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-top:1px solid #e2e8f0;">' +
+				'<div style="min-width:0;">' +
+					'<div style="font-size:11px;font-weight:600;color:#334155;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + label + ' ' + shortSpan((lot.minutes || 0) * 60) + ref + '</div>' +
+					'<div style="font-size:10px;color:#64748b;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + state + '</div>' +
+				'</div>' +
+				'<div style="font-size:11px;font-weight:600;color:#334155;white-space:nowrap;">' + shortSpan(lot.leftSeconds) + '</div>' +
+			'</div>';
+	}
+	if (title) title.textContent = 'Your time by purchase (' + lots.length + ')';
+	list.innerHTML = html;
+	list.scrollTop = 0;
+	panel.style.display = '';
 }
 
 // ---- Session Check ----
@@ -405,6 +518,8 @@ function checkSessionState() {
 	fetch('/api/portal/check-session?mac=' + encodeURIComponent(mac) + '&routerId=' + encodeURIComponent(routerId))
 		.then(function(r) { return r.json(); })
 		.then(function(data) {
+			applyCanPause(data);
+			renderLots(data && data.lots);
 			if (data && data.paused && data.remainingSeconds > 0) {
 				if (data.pausedAuto && juanFiSessionAvailable() && window.JuanFiSession.getToken()) {
 					// Frozen by the offline sweep, not by the customer: restore it.
@@ -823,6 +938,35 @@ function coinModalOpen() {
 	return !!modal && modal.style.display !== 'none';
 }
 
+// ---- The support chat's slot nudge ----
+// The assistant can ask this page to look at the slot again when the customer
+// reports in the chat that the coins did not register. With a dialog already on
+// screen the slot is read right away instead of on the next one-second tick;
+// without one there is nothing to credit yet, so the button that opens the
+// dialog is pointed out - a coin dropped before that tap is never counted.
+var coinNudgeTimer = null;
+window.AircoinsPortal = window.AircoinsPortal || {};
+window.AircoinsPortal.refreshCoinStatus = function () {
+	if (coinModalOpen()) {
+		if (airCoinsSessionId) airCoinsCheck();
+		return;
+	}
+	flashInsertButton();
+};
+
+function flashInsertButton() {
+	var btn = document.getElementById(isConnected ? 'extendBtn' : 'insertBtn');
+	if (!btn || btn.disabled) return;
+	btn.style.transition = 'box-shadow 0.25s ease, transform 0.25s ease';
+	btn.style.boxShadow = '0 0 0 4px rgba(250, 204, 21, 0.95)';
+	btn.style.transform = 'scale(1.03)';
+	clearTimeout(coinNudgeTimer);
+	coinNudgeTimer = setTimeout(function () {
+		btn.style.boxShadow = '';
+		btn.style.transform = '';
+	}, 4000);
+}
+
 function renderCoinWait() {
 	var el = document.getElementById('coinWaitTimer');
 	if (!el) return;
@@ -1126,16 +1270,32 @@ function redeemVoucher(code) {
 // onto the same MAC account, so the minutes stack on top of what is left. No
 // re-login happens here - the panel extends the live session in place (CoA on
 // RADIUS routers, refreshed local user on API routers).
+function openVoucherModal() {
+	var input = document.getElementById('voucherInputModal');
+	if (input) input.value = '';
+	voucherModalNote('');
+	showModal('voucherModal');
+	if (input) {
+		setTimeout(function() { try { input.focus(); } catch (e) {} }, 50);
+	}
+}
+
+function voucherModalNote(text) {
+	var msg = document.getElementById('voucherModalMsg');
+	if (msg) msg.textContent = text || '';
+}
+
 function applyVoucherConnected() {
-	var input = document.getElementById('voucherInputConnected');
-	var btn = document.getElementById('voucherApplyBtnConnected');
+	var input = document.getElementById('voucherInputModal');
+	var btn = document.getElementById('voucherRedeemBtn');
 	if (!input || !btn) return;
 	var code = input.value.trim();
-	if (!code) { alert('Please enter voucher code'); return; }
+	if (!code) { voucherModalNote('Please enter voucher code'); return; }
 	if (code.replace(/[^0-9a-fA-F]/g, '').toUpperCase() === macVoucherCode()) {
-		alert('That is this device\'s own code - enter the code printed on the voucher.');
+		voucherModalNote('That is this device\'s own code - enter the code printed on the voucher.');
 		return;
 	}
+	voucherModalNote('');
 	btn.disabled = true;
 	btn.textContent = 'REDEEMING...';
 	fetch('/api/vouchers/redeem', {
@@ -1146,12 +1306,13 @@ function applyVoucherConnected() {
 		return r.json().then(function(d) { return { ok: r.ok, d: d }; });
 	}).then(function(res) {
 		btn.disabled = false;
-		btn.textContent = 'REDEEM VOUCHER';
+		btn.textContent = 'REDEEM';
 		if (!(res.ok && res.d && res.d.success)) {
-			alert('Voucher: ' + ((res.d && res.d.error) || 'could not be redeemed'));
+			voucherModalNote('Voucher: ' + ((res.d && res.d.error) || 'could not be redeemed'));
 			return;
 		}
 		input.value = '';
+		hideModal('voucherModal');
 		showConnectedState(res.d.remainingSeconds);
 		setTimeout(function() { syncSessionTime(); }, 2500);
 		setTimeout(function() { syncSessionTime(); }, 8000);
@@ -1160,8 +1321,8 @@ function applyVoucherConnected() {
 			+ 'New time left: ' + secondsToDhms(res.d.remainingSeconds));
 	}).catch(function() {
 		btn.disabled = false;
-		btn.textContent = 'REDEEM VOUCHER';
-		alert('Voucher redemption failed. Please try again.');
+		btn.textContent = 'REDEEM';
+		voucherModalNote('Voucher redemption failed. Please try again.');
 	});
 }
 
@@ -1252,6 +1413,8 @@ function doPause() {
 			if (juanFiSessionAvailable()) { try { window.JuanFiSession.reportState('pause'); } catch (e) {} }
 			showPausedState(data.remainingSeconds);
 		} else {
+			// The server says this time cannot be frozen: stop offering PAUSE.
+			if (data && data.noPause) canPauseSession = false;
 			setPauseButton(isPaused);
 			alert('Could not pause: ' + ((data && data.error) || 'unknown error'));
 		}

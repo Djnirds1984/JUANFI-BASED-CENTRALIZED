@@ -196,9 +196,10 @@ test('every vendo gets a card with its own takings, not a shared dropdown', () =
 
   // The whole shop's tally, drawn inside the grid so the same 5-second swap
   // that refreshes the cards refreshes it too. It counts the cards on screen,
-  // so a search narrows both the grid and the numbers under it.
+  // so a search narrows both the grid and the numbers under it - and the
+  // cards it counts are the ones ranked by today's coins.
   assert.match(page, /\$\{onlineCount\} online/);
-  assert.match(page, /shown\.length - onlineCount\} offline/);
+  assert.match(page, /ranked\.length - onlineCount\} offline/);
   assert.ok(css.includes('.aircoins-counts'), 'the tally spans the grid');
 
   // The numbers move on their own, or the cards would be stale the moment the

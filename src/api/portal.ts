@@ -9,6 +9,9 @@ import { config } from '../config';
 import { getDb } from '../database';
 import { mikrotikTimeToSeconds, secondsToLimitUptime, generateSessionToken } from '../services/deviceSessions';
 import { grantMinutesToMac } from '../services/timeCredit';
+import {
+  accountWindowEnded, hasConsumableRunning, hasLots, listTimeLots, liveSeconds, queuedSeconds, rebuildAccountTime, reconcileTimeLots,
+} from '../services/timeLots';
 import { getTrialSettings, claimTrial, releaseTrialClaim } from '../services/trial';
 import { findDevice, loadDevices, firmwareTypeOf } from '../services/deviceRegistry';
 import { autoSelectVendo, namesNetwork } from '../services/vendoAutoSelect';
@@ -198,6 +201,23 @@ router.get('/check-session', async (req: Request, res: Response) => {
       }
     }
 
+    // Per-transaction breakdown for the portal: each coin insert is its own
+    // lot with its own deadline; the countdown above shows their total.
+    const lotsFor = (name: string) => {
+      try { return listTimeLots(db, routerId, name); } catch { return []; }
+    };
+    // A consumable purchase (no pause) hides the PAUSE button and makes
+    // /pause refuse. The rule belongs to the purchase that is RUNNING: a
+    // consumable voucher still waiting in the queue must not take PAUSE away
+    // from pausable time the customer is using right now, and buying more time
+    // under a running consumable voucher cannot bring PAUSE back either.
+    const canPauseFor = (name: string) => {
+      try {
+        if (!hasLots(db, routerId, name)) return true;
+        return !hasConsumableRunning(db, routerId, name);
+      } catch { return true; }
+    };
+
     // The panel's Active Devices tab shows the router's live `session-time-left`
     // (polled every second). The portal must show the SAME value, so read it the
     // same way instead of deriving it from the account's wall-clock expiry_at.
@@ -253,9 +273,14 @@ router.get('/check-session', async (req: Request, res: Response) => {
     // balance in device_sessions. Report it so the portal shows the paused
     // panel with a RESUME button instead of "no session".
     if (!hotspotUser) {
+      // Same separator-insensitive match as accountFor: a paused account is
+      // disabled, so it never reaches the query above, and its row may be
+      // spelled `4c:34:88:..` while the portal asks for `4C3488..`.
       const pausedAcct = db.prepare(
-        'SELECT id, username, paused_auto FROM hotspot_users WHERE router_id = ? AND username = ? AND paused = 1'
-      ).get(routerId, effectiveUsername) as any;
+        `SELECT id, username, paused_auto FROM hotspot_users
+         WHERE router_id = ? AND paused = 1
+           AND UPPER(REPLACE(REPLACE(username, ':', ''), '-', '')) = ?`
+      ).get(routerId, effectiveUsername.replace(/[^0-9a-fA-F]/g, '').toUpperCase()) as any;
       if (pausedAcct) {
         const sess = db.prepare(
           `SELECT remaining_seconds FROM device_sessions
@@ -277,6 +302,10 @@ router.get('/check-session', async (req: Request, res: Response) => {
             // pause keeps its RESUME button.
             pausedAuto: Number(pausedAcct.paused_auto) === 1,
             username: effectiveUsername,
+            // A frozen account always gets RESUME: the rule only decides
+            // whether time may be frozen in the first place.
+            canPause: true,
+            lots: lotsFor(effectiveUsername),
           });
           return;
         }
@@ -302,6 +331,8 @@ router.get('/check-session', async (req: Request, res: Response) => {
           liveChecked,
           paused: false,
           username: effectiveUsername,
+          canPause: canPauseFor(effectiveUsername),
+          lots: lotsFor(effectiveUsername),
         });
         return;
       }
@@ -349,6 +380,17 @@ router.get('/check-session', async (req: Request, res: Response) => {
       }
     }
 
+    // One purchase at a time: the router's clock above covers only the purchase
+    // that is RUNNING. If it has just hit zero while the customer still owns
+    // queued time (the 5s sync is about to hand the next purchase over), keep
+    // reporting the owned time instead of flipping the portal to "no session".
+    if (remainingSeconds <= 0) {
+      try {
+        const owned = liveSeconds(db, routerId, effectiveUsername);
+        if (owned > 0) remainingSeconds = owned;
+      } catch { /* ledger unavailable: keep the router's answer */ }
+    }
+
     // `online` is true only when the device has a LIVE session on the router.
     // `hasSession` only means "time is available" (it can be true while the
     // device is offline, from the stored paid validity). The portal must use
@@ -363,6 +405,8 @@ router.get('/check-session', async (req: Request, res: Response) => {
       liveChecked,
       paused: false,
       username: effectiveUsername,
+      canPause: canPauseFor(effectiveUsername),
+      lots: lotsFor(effectiveUsername),
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -405,7 +449,7 @@ router.post('/logout', (req: Request, res: Response) => {
 function resolvePortalIdentity(db: any, routerId: number, macWithColons: string, macNoColons: string, pausedOnly: boolean): { username: string; acct: any } | null {
   const filter = pausedOnly ? 'paused = 1' : 'disabled = 0';
   let acct = db.prepare(
-    `SELECT id, username, expiry_at, paused FROM hotspot_users WHERE router_id = ? AND username = ? AND ${filter}`
+    `SELECT id, username, expiry_at, paused, paid_started_at, radius_profile_id FROM hotspot_users WHERE router_id = ? AND username = ? AND ${filter}`
   ).get(routerId, macNoColons) as any;
   let username = macNoColons;
   if (!acct) {
@@ -417,7 +461,7 @@ function resolvePortalIdentity(db: any, routerId: number, macWithColons: string,
     if (bound && bound.username) {
       username = String(bound.username).trim().toUpperCase();
       acct = db.prepare(
-        `SELECT id, username, expiry_at, paused FROM hotspot_users WHERE router_id = ? AND username = ? AND ${filter}`
+        `SELECT id, username, expiry_at, paused, paid_started_at, radius_profile_id FROM hotspot_users WHERE router_id = ? AND username = ? AND ${filter}`
       ).get(routerId, username) as any;
     }
   }
@@ -458,15 +502,54 @@ router.post('/pause', async (req: Request, res: Response) => {
     }
     const { username, acct } = ident;
 
+    // The account's lots are the hard stop: an account whose paid time ran
+    // out - including a lot whose Validity Period closed - owns nothing,
+    // not even the balance the router still seems to hold.
+    if (accountWindowEnded(db, routerId, acct)) {
+      res.status(400).json({ error: 'Session expired', expired: true, username });
+      return;
+    }
+
     // Already paused: idempotent success with the frozen balance.
     if (acct.paused) {
       res.json({ success: true, alreadyPaused: true, remainingSeconds: pausedBalance(db, routerId, mac, username), username });
       return;
     }
 
+    // Only the purchase that is RUNNING decides whether time can be frozen.
+    // The voucher rule is insisted until all of that voucher's time is spent:
+    // a coin inserted meanwhile waits in the queue with its own rule, so it
+    // cannot re-open PAUSE before its turn.
+    if (hasConsumableRunning(db, routerId, username)) {
+      res.status(400).json({
+        error: 'The time running now cannot be paused',
+        noPause: true,
+        username,
+      });
+      return;
+    }
+
+    // An expired account has nothing left to freeze. The router can still hold
+    // a live session for it - a rejected RADIUS login falls back to the local
+    // hotspot user and its leftover limit-uptime - and banking THAT as a paused
+    // balance is how an account that expired hours earlier came back with 444s:
+    // pause froze it, resume re-armed expiry_at, and the customer saw time the
+    // panel had already taken away. Expired accounts keep the 60s portal grace
+    // instead; more time has to be bought.
+    const expiryMs = acct.expiry_at
+      ? new Date(String(acct.expiry_at).replace(' ', 'T') + 'Z').getTime()
+      : NaN;
+    if (Number.isFinite(expiryMs) && expiryMs <= Date.now()) {
+      res.status(400).json({ error: 'Session expired', expired: true, username });
+      return;
+    }
+
     // Remaining time: live session-time-left (authoritative) > stored session
     // balance > wall-clock expiry. Same precedence as check-session.
+    // The router's clock only covers the RUNNING purchase (one purchase at a
+    // time), so the purchases still queued are added on top before freezing.
     let remaining = 0;
+    let fromRouter = false;
     try {
       if (mikroTikService.isConnected(routerId)) {
         const live = await mikroTikService.getActiveSessions(routerId);
@@ -477,12 +560,13 @@ router.post('/pause', async (req: Request, res: Response) => {
         });
         if (conn) {
           const left = mikrotikTimeToSeconds(conn['session-time-left']);
-          if (left !== Infinity) remaining = Math.max(0, Math.floor(left));
+          if (left !== Infinity) { remaining = Math.max(0, Math.floor(left)); fromRouter = true; }
         }
       }
     } catch (liveErr: any) {
       console.error('pause live lookup failed:', liveErr.message);
     }
+    if (fromRouter) remaining += queuedSeconds(db, routerId, username);
     if (remaining <= 0) remaining = pausedBalance(db, routerId, mac, username);
     if (remaining <= 0 && acct.expiry_at) {
       const expiryMs = new Date(String(acct.expiry_at).replace(' ', 'T') + 'Z').getTime();
@@ -504,6 +588,9 @@ router.post('/pause', async (req: Request, res: Response) => {
 
     const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
     const apply = db.transaction(() => {
+      // The ledger follows the balance the router actually still holds: what
+      // was used is burned from the oldest lot before the rest is frozen.
+      reconcileTimeLots(db, routerId, username, remaining);
       db.prepare(
         `UPDATE hotspot_users SET disabled = 1, paused = 1, paused_auto = 0, expiry_at = NULL, updated_at = datetime('now') WHERE id = ?`
       ).run(acct.id);
@@ -565,20 +652,56 @@ router.post('/resume', async (req: Request, res: Response) => {
       return;
     }
     const { username, acct } = ident;
+
+    // The purchase window is the hard stop: an account whose lots ran out
+    // must not revive the frozen balance.
+    if (accountWindowEnded(db, routerId, acct)) {
+      res.status(400).json({ error: 'Session expired', expired: true, username });
+      return;
+    }
+
+    // Safety net: a paused account normally holds no expiry_at (pause clears
+    // it), but if a wall clock survived it must not be re-armed past its end.
+    const expiryMs = acct.expiry_at
+      ? new Date(String(acct.expiry_at).replace(' ', 'T') + 'Z').getTime()
+      : NaN;
+    if (Number.isFinite(expiryMs) && expiryMs <= Date.now()) {
+      res.status(400).json({ error: 'Session expired', expired: true, username });
+      return;
+    }
+
     const remaining = pausedBalance(db, routerId, mac, username);
     if (remaining <= 0) {
       res.status(400).json({ error: 'No paused time to resume' });
       return;
     }
 
-    const expiryAt = new Date(Date.now() + remaining * 1000).toISOString().replace('T', ' ').slice(0, 19);
-    db.prepare(
-      `UPDATE hotspot_users SET disabled = 0, paused = 0, paused_auto = 0, expiry_at = ?, updated_at = datetime('now') WHERE id = ?`
-    ).run(expiryAt, acct.id);
+    // The ledger decides what is left when it exists: activate the next lot
+    // (the previous one may have been used up) and rebuild the wall clock from
+    // everything still owned. Accounts without lots keep the frozen balance.
+    let owned = remaining;
+    let expiryAt: string;
+    if (hasLots(db, routerId, username)) {
+      db.prepare(
+        `UPDATE hotspot_users SET disabled = 0, paused = 0, paused_auto = 0, updated_at = datetime('now') WHERE id = ?`
+      ).run(acct.id);
+      const rebuilt = rebuildAccountTime(db, routerId, username);
+      owned = rebuilt.remaining;
+      expiryAt = rebuilt.expiryAt;
+      if (owned <= 0) {
+        res.status(400).json({ error: 'Session expired', expired: true, username });
+        return;
+      }
+    } else {
+      expiryAt = new Date(Date.now() + remaining * 1000).toISOString().replace('T', ' ').slice(0, 19);
+      db.prepare(
+        `UPDATE hotspot_users SET disabled = 0, paused = 0, paused_auto = 0, expiry_at = ?, updated_at = datetime('now') WHERE id = ?`
+      ).run(expiryAt, acct.id);
+    }
     db.prepare(
       `UPDATE device_sessions SET status = 'active', is_online = 0, remaining_seconds = ?, last_seen = datetime('now')
        WHERE router_id = ? AND (mac_address = ? OR (username <> '' AND UPPER(username) = ?))`
-    ).run(remaining, routerId, mac, username);
+    ).run(owned, routerId, mac, username);
 
     // The next login must start with the FULL balance: reset accumulated
     // counters and set limit-uptime (local-auth fallback; RADIUS mode derives
@@ -586,14 +709,14 @@ router.post('/resume', async (req: Request, res: Response) => {
     try {
       if (mikroTikService.isConnected(routerId)) {
         await mikroTikService.resetHotspotUserCounters(routerId, username);
-        await mikroTikService.setUserUptimeLimit(routerId, username, secondsToLimitUptime(remaining));
+        await mikroTikService.setUserUptimeLimit(routerId, username, secondsToLimitUptime(owned));
       }
     } catch (limitErr: any) {
       console.warn('resume limit-uptime failed (RADIUS expiry still applies):', limitErr.message);
     }
 
-    console.log(`portal resume: ${username} on router ${routerId} with ${remaining}s`);
-    res.json({ success: true, remainingSeconds: remaining, username, expiresAt: expiryAt });
+    console.log(`portal resume: ${username} on router ${routerId} with ${owned}s`);
+    res.json({ success: true, remainingSeconds: owned, username, expiresAt: expiryAt });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
@@ -650,6 +773,7 @@ router.post('/trial', async (req: Request, res: Response) => {
         authMode: routerRow.auth_mode || 'api',
         hybridLocalUsers: Number(routerRow.radius_local_users) === 1,
         logTag: 'trial',
+        source: 'trial',
       });
       console.log(`trial: ${macNoColon} on router ${routerId} +${trial.minutes}min (total ${grant.remainingSeconds}s)`);
       res.json({

@@ -1,6 +1,10 @@
 import { getDb } from '../database';
 import { mikroTikService } from './mikrotik';
 import { sendDisconnectRequest, logRadiusEvent, isRadiusRunning } from './radiusServer';
+import { stampUtc } from './validityWindow';
+import {
+  expireDueLots, queuedSeconds, rebuildAccountTime, reconcileTimeLots,
+} from './timeLots';
 
 /*
  * Zero-time enforcement.
@@ -103,6 +107,110 @@ export async function runHotspotExpirySweep(now: Date = new Date(), onlyRouterId
   for (const router of routers) {
     const routerId = Number(router.id);
     const nasIp = String(router.host || '').split(':')[0];
+
+    // Validity Period enforcement, per transaction lot. Every purchase keeps
+    // its own deadline: the oldest lot burns first, a lot that is never used
+    // closes on its own deadline, and the next purchase's clock only starts
+    // when it becomes active. Identities whose leftover was just dropped go
+    // into `windowDropped` so the pass below closes their live session too -
+    // the router still holds the larger Session-Timeout it was granted before
+    // the deadline passed.
+    const windowDropped = new Set<string>();
+    try {
+      const lotAccounts = db.prepare(
+        `SELECT DISTINCT username FROM time_lots
+         WHERE router_id = ? AND state IN ('active', 'queued')`
+      ).all(routerId) as any[];
+
+      for (const lotRow of lotAccounts) {
+        const username = String(lotRow.username || '');
+        if (!username) continue;
+        const acct = db.prepare(
+          `SELECT id, username, expiry_at, paused FROM hotspot_users
+           WHERE router_id = ? AND UPPER(username) = ? ORDER BY id DESC LIMIT 1`
+        ).get(routerId, username.toUpperCase()) as any;
+        if (!acct) continue; // orphan lots: a later credit re-claims them
+
+        // Bring the ledger down to what the account really still owns: the
+        // frozen balance while paused, else the wall clock the router is
+        // honouring. The difference was used and is burned oldest-lot-first.
+        let target: number | null = null;
+        if (Number(acct.paused) === 1) {
+          const macKey = String(username).replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+          const macColon = macKey.length === 12 ? (macKey.toLowerCase().match(/.{2}/g) || []).join(':') : '';
+          const sess = db.prepare(
+            `SELECT remaining_seconds FROM device_sessions
+             WHERE router_id = ? AND ((? <> '' AND mac_address = ?) OR (username <> '' AND UPPER(username) = ?))
+             ORDER BY last_seen DESC LIMIT 1`
+          ).get(routerId, macColon, macColon, String(acct.username).toUpperCase()) as any;
+          if (sess) target = Math.max(0, Math.floor(Number(sess.remaining_seconds) || 0));
+        } else if (acct.expiry_at) {
+          const ms = accountExpiryMs(acct.expiry_at);
+          target = ms === null ? 0 : Math.max(0, Math.floor((ms - nowMs) / 1000));
+          // One purchase at a time: the wall clock is the RUNNING purchase, so
+          // the queued ones are still owned until their turn starts.
+          target += queuedSeconds(db, routerId, username);
+        }
+        if (target !== null) reconcileTimeLots(db, routerId, username, target);
+
+        const due = expireDueLots(db, routerId, username, nowMs);
+        const { remaining } = rebuildAccountTime(db, routerId, username, nowMs);
+
+        if (due.droppedSeconds > 0) {
+          windowDropped.add(identityKey(username));
+          console.log(
+            `[validity] ${username} on router ${routerId}: ${due.droppedSeconds}s unused expired ` +
+            `(${due.lots} lot(s) past their Validity Period; ${remaining}s still owned)`
+          );
+        }
+        // A paused account with nothing left must not offer RESUME.
+        if (remaining <= 0 && Number(acct.paused) === 1) {
+          db.prepare(
+            `UPDATE hotspot_users SET paused = 0, paused_auto = 0, expiry_at = ?, updated_at = datetime('now')
+             WHERE id = ?`
+          ).run(stampUtc(nowMs - 1000), acct.id);
+        }
+      }
+
+      // Accounts that predate the ledger keep the single top-up window until
+      // their next purchase seeds a lot.
+      const stamped = db.prepare(
+        `SELECT u.id, u.username, u.paid_started_at, p.validity_period
+         FROM hotspot_users u
+         JOIN radius_profiles p ON p.id = u.radius_profile_id
+         WHERE u.router_id = ? AND u.paid_started_at IS NOT NULL AND u.paid_started_at <> ''
+           AND p.validity_period > 0
+           AND NOT EXISTS (
+             SELECT 1 FROM time_lots l
+             WHERE l.router_id = u.router_id AND UPPER(l.username) = UPPER(u.username)
+           )`
+      ).all(routerId) as any[];
+      for (const row of stamped) {
+        const startedMs = accountExpiryMs(row.paid_started_at);
+        if (startedMs === null) continue;
+        const validitySec = Number(row.validity_period) || 0;
+        const deadlineMs = startedMs + validitySec * 1000;
+        if (deadlineMs > nowMs) continue;
+        const deadline = new Date(deadlineMs).toISOString().replace('T', ' ').slice(0, 19);
+        db.prepare(
+          `UPDATE hotspot_users SET paused = 0, paused_auto = 0, expiry_at = ?, updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(deadline, row.id);
+        const macKey = String(row.username || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+        const macColon = macKey.length === 12 ? (macKey.toLowerCase().match(/.{2}/g) || []).join(':') : '';
+        db.prepare(
+          `UPDATE device_sessions SET remaining_seconds = 0, status = 'expired'
+           WHERE router_id = ? AND ((? <> '' AND mac_address = ?) OR (username <> '' AND UPPER(username) = ?))`
+        ).run(routerId, macColon, macColon, String(row.username || '').toUpperCase());
+        console.log(
+          `[validity] ${row.username} on router ${routerId}: unused paid time expired at ${deadline} UTC ` +
+          `(${validitySec}s window from its last top-up)`
+        );
+      }
+    } catch (err) {
+      console.error(`[validity] window check failed for router ${routerId}:`, (err as Error).message);
+    }
+
     let accounts: any[] = [];
     try {
       accounts = db.prepare(
@@ -135,7 +243,7 @@ export async function runHotspotExpirySweep(now: Date = new Date(), onlyRouterId
     // The router's own active list covers sessions whose Accounting-Start never
     // reached us (RADIUS restart mid-login, lost UDP).
     let liveOnRouter: any[] = [];
-    const needsRouterList = expiredKeys.size > 0 || blockedAccounts.size > 0;
+    const needsRouterList = expiredKeys.size > 0 || blockedAccounts.size > 0 || windowDropped.size > 0;
     if (needsRouterList && mikroTikService.isConnected(routerId)) {
       try {
         liveOnRouter = await mikroTikService.getActiveConnections(routerId);
@@ -156,9 +264,11 @@ export async function runHotspotExpirySweep(now: Date = new Date(), onlyRouterId
         ? `account expired at ${expiryAt}`
         : blockedAccounts.has(key)
           ? 'account disabled'
-          : orphan
-            ? 'no account for this session (deleted)'
-            : '';
+          : windowDropped.has(key)
+            ? 'validity window closed - unused paid time expired'
+            : orphan
+              ? 'no account for this session (deleted)'
+              : '';
       if (!reason) continue;
       targets.set(`${username.toLowerCase()}|${session.session_id}`, {
         username,
@@ -176,7 +286,9 @@ export async function runHotspotExpirySweep(now: Date = new Date(), onlyRouterId
         ? `account expired at ${expiryAt}`
         : blockedAccounts.has(key)
           ? 'account disabled'
-          : '';
+          : windowDropped.has(key)
+            ? 'validity window closed - unused paid time expired'
+            : '';
       if (!reason) continue;
       // A session the router knows about but radius_sessions does not: kick it
       // through the API by username (no Acct-Session-Id to address it with).

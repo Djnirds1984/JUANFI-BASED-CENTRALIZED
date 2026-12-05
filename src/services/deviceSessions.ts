@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import { getDb } from '../database';
 import { mikroTikService, ActiveSession } from './mikrotik';
 import { isAutoPauseOfflineEnabled } from './sessionSettings';
+import { stampUtc } from './validityWindow';
+import { accountWindowEnded, hasConsumableRunning, hasLots, liveSeconds, rebuildAccountTime } from './timeLots';
 import { config } from '../config';
 
 /**
@@ -440,7 +442,7 @@ export async function restoreSession(params: {
   const dbChk = getDb();
   const nameKey = String(session.username).replace(/[^0-9a-fA-F]/g, '').toUpperCase();
   const acctChk = dbChk.prepare(
-    `SELECT id, paused, paused_auto FROM hotspot_users
+    `SELECT id, username, paused, paused_auto, expiry_at, paid_started_at, radius_profile_id FROM hotspot_users
      WHERE router_id = ?
        AND (LOWER(username) = LOWER(?)
             OR (? <> '' AND UPPER(REPLACE(REPLACE(username, ':', ''), '-', '')) = ?))
@@ -448,18 +450,45 @@ export async function restoreSession(params: {
   ).get(session.router_id, session.username, nameKey.length === 12 ? nameKey : '', nameKey) as any;
   let paused = !!acctChk && Number(acctChk.paused) === 1;
 
-  // Auto-pause is a safety net, not a decision the customer made: the sync
-  // froze the account because the phone briefly dropped off the router. The
-  // device has just presented this token, so it is back — unfreeze it and
-  // continue as a normal restore. Leaving it paused put a RESUME panel in
-  // front of a customer who never asked to pause ("my time is gone"), and each
-  // of those was a manual tap before any internet came back.
-  if (paused && acctChk && Number(acctChk.paused_auto) === 1 && remaining > 0) {
-    const expiryAt = new Date(Date.now() + remaining * 1000).toISOString().replace('T', ' ').slice(0, 19);
+  // Auto-pause only protects a purchase that still owns time inside its own
+  // lot window. Once every lot is spent - or the active lot's deadline closed -
+  // the row becomes a normal expired account instead of being resumed (or left
+  // showing a paused balance the customer can never use).
+  if (acctChk && accountWindowEnded(dbChk, session.router_id, acctChk)) {
     dbChk.prepare(
-      `UPDATE hotspot_users SET disabled = 0, paused = 0, paused_auto = 0, expiry_at = ?,
-         updated_at = datetime('now') WHERE id = ?`
-    ).run(expiryAt, acctChk.id);
+      `UPDATE hotspot_users SET paused = 0, paused_auto = 0, expiry_at = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(stampUtc(Date.now() - 1000), acctChk.id);
+    dbChk.prepare(
+      `UPDATE device_sessions SET status = 'expired', remaining_seconds = 0 WHERE id = ?`
+    ).run(session.id);
+    console.log(
+      `restoreSession: ${session.username} on router ${session.router_id} validity window closed - paid time expired`
+    );
+    paused = false;
+  } else if (paused && acctChk && Number(acctChk.paused_auto) === 1 && remaining > 0) {
+    // Auto-pause is a safety net, not a decision the customer made: the sync
+    // froze the account because the phone briefly dropped off the router. The
+    // device has just presented this token, so it is back — unfreeze it and
+    // continue as a normal restore. Leaving it paused put a RESUME panel in
+    // front of a customer who never asked to pause ("my time is gone"), and each
+    // of those was a manual tap before any internet came back.
+    //
+    // The ledger decides the balance: rebuilding it also promotes the next lot
+    // when the active one was used up, so a resumed session never keeps a wall
+    // clock that outlives the lots behind it.
+    dbChk.prepare(
+      `UPDATE hotspot_users SET disabled = 0, paused = 0, paused_auto = 0, updated_at = datetime('now') WHERE id = ?`
+    ).run(acctChk.id);
+    if (hasLots(dbChk, session.router_id, acctChk.username)) {
+      const rebuilt = rebuildAccountTime(dbChk, session.router_id, acctChk.username);
+      if (rebuilt.remaining > 0) remaining = rebuilt.remaining;
+    } else {
+      const expiryAt = new Date(Date.now() + remaining * 1000).toISOString().replace('T', ' ').slice(0, 19);
+      dbChk.prepare(
+        `UPDATE hotspot_users SET expiry_at = ?, updated_at = datetime('now') WHERE id = ?`
+      ).run(expiryAt, acctChk.id);
+    }
     dbChk.prepare(
       `UPDATE device_sessions SET status = 'active', remaining_seconds = ?, last_seen = datetime('now') WHERE id = ?`
     ).run(remaining, session.id);
@@ -769,8 +798,19 @@ function autoPauseOfflineSession(db: any, session: any, now: string): boolean {
   if (Number(acct.paused) === 1) return false;
   if (Number(acct.disabled) === 1) return false;
 
+  // Consumable time is sold without a pause: the clock keeps running while the
+  // phone is away, otherwise walking out of range would freeze it for free.
+  // Only the purchase that is RUNNING counts - a consumable voucher waiting in
+  // the queue has not started, so pausable time running now still freezes.
+  if (hasConsumableRunning(db, session.router_id, acct.username)) return false;
+
   let remaining = Math.max(0, Math.floor(Number(session.remaining_seconds) || 0));
-  if (acct.expiry_at) {
+  if (hasLots(db, session.router_id, acct.username)) {
+    // One purchase at a time: the frozen balance is everything still owned.
+    // Queued purchases resume with the account even though only the running
+    // one is on the router's clock.
+    remaining = liveSeconds(db, session.router_id, acct.username);
+  } else if (acct.expiry_at) {
     const expiryMs = new Date(String(acct.expiry_at).replace(' ', 'T') + 'Z').getTime();
     if (Number.isFinite(expiryMs)) {
       const left = Math.max(0, Math.floor((expiryMs - Date.now()) / 1000));

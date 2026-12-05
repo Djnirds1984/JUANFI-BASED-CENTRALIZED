@@ -1,6 +1,12 @@
 import { mikroTikService } from './mikrotik';
+import { getDb } from '../database';
 import { tokenForAccount, bindSession, mikrotikTimeToSeconds } from './deviceSessions';
 import { purgeLocalDeviceUsers } from './activeDevices';
+import { stampUtc } from './validityWindow';
+import {
+  addTimeLot, liveSeconds, queuedSeconds, rebuildAccountTime, reconcileTimeLots, seedLegacyLot,
+} from './timeLots';
+import type { TimeLotRule } from './timeLots';
 
 /*
  * One implementation of "give N minutes to this device's MAC identity and make
@@ -41,7 +47,21 @@ export function mikrotikUptimeToSeconds(value: any): number {
  * CALLER wraps it in a transaction (redeem combines it with the voucher
  * mark-used update; nested transactions are not portable).
  */
-export function creditMacAccount(db: any, routerId: number, macNoColon: string, duration: number, authMode: string) {
+export function creditMacAccount(
+  db: any,
+  routerId: number,
+  macNoColon: string,
+  duration: number,
+  authMode: string,
+  meta?: {
+    txnId?: string;
+    source?: string;
+    /** A voucher's rule: pausable (default) or consumable. */
+    rule?: TimeLotRule | string;
+    /** Deadline for the bought time, overriding the profile Validity Period. */
+    validitySeconds?: number | null;
+  },
+) {
   // RADIUS mode: give the coin-insert account the router's DEFAULT RADIUS
   // profile so rate-limit / idle-timeout come from the profile (the coin's
   // own paid time still becomes the Session-Timeout).
@@ -64,7 +84,7 @@ export function creditMacAccount(db: any, routerId: number, macNoColon: string, 
   let accountUsername = macNoColon;
 
   const findRows = (name: string) => db.prepare(
-    `SELECT id, username, expiry_at, paused FROM hotspot_users
+    `SELECT id, username, expiry_at, paused, radius_profile_id FROM hotspot_users
      WHERE router_id = ?
        AND (LOWER(username) = LOWER(?)
             OR (? <> '' AND UPPER(REPLACE(REPLACE(username, ':', ''), '-', '')) = ?))
@@ -89,42 +109,117 @@ export function creditMacAccount(db: any, routerId: number, macNoColon: string, 
     }
   }
 
-  let expiryAt: string;
-  let hadRemaining = false;
-  const now = new Date();
-  const addMs = duration * 60 * 1000;
+  const nowMs = Date.now();
+  const seconds = Math.max(0, Math.floor(Number(duration) * 60));
+  const minutes = Math.max(0, Math.floor(Number(duration) || 0));
+
+  // Validity window: unused paid minutes must not outlive the profile the
+  // account sits on (the router's default profile for a coin MAC account).
+  // 0 = the operator asked for no limit. Each lot starts this window when its
+  // own clock begins, not when the coins were inserted.
+  const validityProfileId = (rows.find((row) => Number(row.radius_profile_id) > 0)?.radius_profile_id)
+    || defaultProfile?.id || 0;
+  let validitySec = 0;
+  if (validityProfileId) {
+    try {
+      const validityRow = db.prepare('SELECT validity_period FROM radius_profiles WHERE id = ?')
+        .get(validityProfileId) as any;
+      validitySec = Math.max(0, Number(validityRow?.validity_period) || 0);
+    } catch {
+      validitySec = 0;
+    }
+  }
   const expiryMsOf = (value: any) => {
     const ms = value ? new Date(String(value).replace(' ', 'T') + 'Z').getTime() : 0;
     return Number.isFinite(ms) ? ms : 0;
   };
 
-  if (rows.length) {
-    // ALWAYS stack onto unused time - whether or not the portal flagged this
-    // as an "extend". A new coin insert must ADD to any remaining time, never
-    // reset it (otherwise the leftover time is lost before the new time is
-    // applied - the captive-popup "time disappears then adds" bug). The best
-    // row wins: a stale duplicate must not eat the customer's balance.
-    let currentExpiry = rows.reduce((best, row) => Math.max(best, expiryMsOf(row.expiry_at)), 0);
-    // Paused account: pause cleared expiry_at and froze the balance in
-    // device_sessions. Stack the coin onto that frozen balance (and unpause
-    // via the UPDATE below) so no paid time is lost.
-    if (rows.some((row) => Number(row.paused) === 1)) {
+  // A voucher brings its own rule. Pausable codes carry the deadline the
+  // operator chose (falling back to the profile's Validity Period), because
+  // pausing only makes sense when the time cannot be kept forever. A
+  // consumable code never expires - it is simply burned while the clock runs.
+  const rule: TimeLotRule = meta?.rule === 'consumable' ? 'consumable' : 'pausable';
+  const lotValiditySec = rule === 'consumable'
+    ? 0
+    : (meta?.validitySeconds !== undefined && meta?.validitySeconds !== null
+      ? Math.max(0, Math.floor(Number(meta.validitySeconds) || 0))
+      : validitySec);
+
+  // The identity the ledger belongs to: the real account row when one exists,
+  // so lots resolve exactly like the portal and RADIUS do.
+  const canonical = rows.find((row) => String(row.username).toUpperCase() === String(macNoColon).toUpperCase())
+    || rows.find((row) => String(row.username).replace(/[^0-9a-fA-F]/g, '').toUpperCase() === macKey)
+    || rows[0];
+  const lotUsername = String(canonical?.username || accountUsername || macNoColon).trim().toUpperCase();
+
+  // What the account owns RIGHT NOW, before this purchase is added. It burns
+  // what the router already spent (oldest lot first) and tells the caller
+  // whether the device has paid time to extend (CoA) or needs a fresh login.
+  const pausedNow = rows.some((row) => Number(row.paused) === 1);
+  if (canonical) {
+    let targetSeconds = 0;
+    if (pausedNow) {
       const sess = db.prepare(
         `SELECT remaining_seconds FROM device_sessions
          WHERE router_id = ? AND (mac_address = ? OR (username <> '' AND UPPER(username) = ?))
          ORDER BY last_seen DESC LIMIT 1`
-      ).get(routerId, macColon, accountUsername) as any;
-      const frozen = sess ? Math.max(0, Math.floor(Number(sess.remaining_seconds) || 0)) : 0;
-      if (frozen > 0) currentExpiry = now.getTime() + frozen * 1000;
-    }
-    if (currentExpiry > now.getTime()) {
-      hadRemaining = true;
-      expiryAt = new Date(currentExpiry + addMs).toISOString().replace('T', ' ').slice(0, 19);
+      ).get(routerId, macColon, lotUsername) as any;
+      // No frozen row means we cannot prove anything was used - keep the
+      // ledger as it is rather than wiping a balance nobody touched.
+      targetSeconds = sess
+        ? Math.max(0, Math.floor(Number(sess.remaining_seconds) || 0))
+        : liveSeconds(db, routerId, lotUsername);
     } else {
-      expiryAt = new Date(now.getTime() + addMs).toISOString().replace('T', ' ').slice(0, 19);
+      const currentExpiry = rows.reduce((best, row) => Math.max(best, expiryMsOf(row.expiry_at)), 0);
+      targetSeconds = currentExpiry > nowMs ? Math.floor((currentExpiry - nowMs) / 1000) : 0;
+      // `expiry_at` is the RUNNING purchase only (one purchase at a time), so the
+      // queued purchases are still owned and must not be burned by this
+      // reconcile - they are not on the router's clock yet.
+      targetSeconds += queuedSeconds(db, routerId, lotUsername);
     }
+    reconcileTimeLots(db, routerId, lotUsername, targetSeconds);
+  }
+
+  // A brand-new account starts with no expiry: the ledger below is the source
+  // of truth and `rebuildAccountTime` publishes the derived value.
+  if (!rows.length) {
     db.prepare(
-      `UPDATE hotspot_users SET disabled = 0, paused = 0, expiry_at = ?, updated_at = datetime('now'),
+      `INSERT INTO hotspot_users (router_id, username, password, profile, comment, disabled, expiry_at,
+         paid_started_at, source, radius_profile_id)
+       VALUES (?, ?, '', ?, 'Coin-insert MAC user', 0, NULL, ?, ?, ?)`
+    ).run(
+      routerId, accountUsername,
+      defaultProfile?.name || 'default',
+      stampUtc(nowMs),
+      authMode === 'radius' ? 'radius' : 'api',
+      defaultProfile?.id ?? null
+    );
+  }
+
+  // Carry over whatever the account already held as its first lot, then add
+  // this purchase as a lot of its own: one coin feed = one transaction id =
+  // one lot, even when its batches are credited one poll at a time.
+  seedLegacyLot(db, routerId, lotUsername, validitySec, nowMs);
+  const hadRemaining = liveSeconds(db, routerId, lotUsername) > 0;
+  addTimeLot(db, {
+    routerId,
+    username: lotUsername,
+    seconds,
+    minutes,
+    validitySeconds: lotValiditySec,
+    rule,
+    txnId: meta?.txnId,
+    source: meta?.source || 'coin',
+  });
+
+  const { expiryAt } = rebuildAccountTime(db, routerId, lotUsername, nowMs);
+
+  // Every duplicate row of the identity follows the ledger, and the account is
+  // live again (a credit always un-pauses: the frozen balance is now a lot).
+  if (rows.length) {
+    db.prepare(
+      `UPDATE hotspot_users SET disabled = 0, paused = 0, paused_auto = 0, expiry_at = ?, paid_started_at = ?,
+        updated_at = datetime('now'),
         source = ?, profile = COALESCE(NULLIF(profile, ''), ?),
         radius_profile_id = COALESCE(radius_profile_id, ?)
        WHERE router_id = ?
@@ -133,6 +228,7 @@ export function creditMacAccount(db: any, routerId: number, macNoColon: string, 
               OR (? <> '' AND UPPER(REPLACE(REPLACE(username, ':', ''), '-', '')) = ?))`
     ).run(
       expiryAt,
+      stampUtc(nowMs),
       authMode === 'radius' ? 'radius' : 'api',
       defaultProfile?.name || 'default',
       defaultProfile?.id ?? null,
@@ -142,41 +238,9 @@ export function creditMacAccount(db: any, routerId: number, macNoColon: string, 
       macKey,
       macKey
     );
-  } else {
-    expiryAt = new Date(now.getTime() + addMs).toISOString().replace('T', ' ').slice(0, 19);
-    // Canonical identity: the MAC without separators. A colon-shaped username
-    // creates a SECOND row for the same device, and whichever row RADIUS picks
-    // then disagrees with the panel about the time left.
-    db.prepare(
-      `INSERT INTO hotspot_users (router_id, username, password, profile, comment, disabled, expiry_at, source, radius_profile_id)
-       VALUES (?, ?, '', ?, 'Coin-insert MAC user', 0, ?, ?, ?)`
-    ).run(
-      routerId, accountUsername,
-      defaultProfile?.name || 'default',
-      expiryAt,
-      authMode === 'radius' ? 'radius' : 'api',
-      defaultProfile?.id ?? null
-    );
   }
 
-  // Show the credited time in the panel straight away. Without this the device
-  // list keeps the old balance (often 0 / "expired") while the router already
-  // hands out a fresh Session-Timeout - exactly the "zero time but online"
-  // report.
-  const remainingSeconds = Math.max(
-    1,
-    Math.floor((new Date(expiryAt.replace(' ', 'T') + 'Z').getTime() - Date.now()) / 1000)
-  );
-  try {
-    db.prepare(
-      `UPDATE device_sessions SET remaining_seconds = ?, total_seconds = MAX(total_seconds, ?)
-       WHERE router_id = ? AND (mac_address = ? OR (username <> '' AND UPPER(username) = ?))`
-    ).run(remainingSeconds, remainingSeconds, routerId, macColon, accountUsername);
-  } catch (err: any) {
-    console.warn('mac-credit: could not refresh device_sessions:', err.message);
-  }
-
-  return { expiryAt, hadRemaining, accountUsername };
+  return { expiryAt, hadRemaining, accountUsername: lotUsername };
 }
 
 // Bind the permanent roaming token to this MAC + account (server side) so the
@@ -190,10 +254,17 @@ export function creditMacAccount(db: any, routerId: number, macNoColon: string, 
 export function bindMacToken(routerId: number, macNoColon: string, accountUsername: string, expiryAt: string): void {
   try {
     const macColon = macNoColon.toLowerCase().match(/.{2}/g)?.join(':') || '';
-    const tokenRemaining = Math.max(
+    let tokenRemaining = Math.max(
       0,
       Math.floor((new Date(expiryAt.replace(' ', 'T') + 'Z').getTime() - Date.now()) / 1000)
     );
+    // ONE PURCHASE AT A TIME: `expiryAt` is only the RUNNING purchase, but the
+    // binding is what a roam restore gives back, so it must carry everything the
+    // account owns - the queued purchases included.
+    try {
+      const owned = liveSeconds(getDb(), routerId, accountUsername);
+      if (owned > 0) tokenRemaining = owned;
+    } catch { /* ledger unavailable: keep the wall-clock remainder */ }
     if (macColon) {
       const token = tokenForAccount({ routerId, mac: macColon, username: accountUsername });
       bindSession({ token, mac: macColon, username: accountUsername, sessionTimeLeft: tokenRemaining, routerId });
@@ -433,6 +504,14 @@ export async function grantMinutesToMac(params: {
   authMode: string;
   hybridLocalUsers?: boolean;
   logTag?: string;
+  /** Transaction id of the purchase, so its batches share one time lot. */
+  txnId?: string;
+  /** Ledger source label: 'coin', 'wallet', 'voucher'. */
+  source?: string;
+  /** Voucher rule carried onto the lot (pausable by default). */
+  rule?: TimeLotRule | string;
+  /** Deadline for the bought time instead of the profile's Validity Period. */
+  validitySeconds?: number | null;
   insideTx?: (db: any) => void;
 }): Promise<{ expiryAt: string; remainingSeconds: number; accountUsername: string; hadRemaining: boolean }> {
   const { db, routerId, macNoColon, durationMinutes, authMode } = params;
@@ -440,7 +519,12 @@ export async function grantMinutesToMac(params: {
 
   const { expiryAt, hadRemaining, accountUsername } = db.transaction(() => {
     if (params.insideTx) params.insideTx(db);
-    return creditMacAccount(db, routerId, macNoColon, durationMinutes, authMode);
+    return creditMacAccount(db, routerId, macNoColon, durationMinutes, authMode, {
+      txnId: params.txnId,
+      source: params.source,
+      rule: params.rule,
+      validitySeconds: params.validitySeconds,
+    });
   })();
 
   bindMacToken(routerId, macNoColon, accountUsername, expiryAt);

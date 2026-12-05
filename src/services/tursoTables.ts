@@ -67,6 +67,10 @@ export const SYNC_TABLES: Record<string, SyncPlan> = {
   trial_ip_claims: { key: ['router_id', 'ip_address'], pull: false, stamp: 'claimed_at' },
   chat_threads: { key: ['mac', 'router_id'], pull: false, stamp: 'last_message_at' },
   chat_messages: { key: ['thread_id', 'created_at', 'sender', 'body'], pull: false, stamp: 'created_at' },
+  // Reports ride with the conversations they belong to: forgetting them here
+  // would make the cloud copy a backup of the chat with every hand-over gone.
+  support_tickets: { key: ['thread_id', 'created_at', 'subject'], pull: false, stamp: 'updated_at' },
+  support_ticket_events: { key: ['ticket_id', 'created_at', 'to_status'], pull: false, stamp: 'created_at' },
 
   // ---- money in ----------------------------------------------------------
   payments: { key: ['reference'], pull: false, stamp: 'COALESCE(paid_at, created_at)' },

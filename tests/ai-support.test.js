@@ -34,7 +34,6 @@ try {
 }
 
 const { initializeDatabase, getDb } = require('../src/database');
-const { SAFE_FALLBACK_REPLY } = require('../src/services/aiGuard');
 const { buildSupportFacts, runTool } = require('../src/services/aiTools');
 const { resumeIdleThreads } = require('../src/services/aiSupport');
 initializeDatabase();
@@ -204,49 +203,77 @@ test('the customer can see the answer through the normal poll', async () => {
 
 /* ---- the two safety rules ------------------------------------------------ */
 
-test('a reply that names a source file is replaced and handed to staff', async () => {
+test('a reply that names a source file never reaches the customer - a report does', async () => {
   setModelAnswer('Ayusin natin ito sa src/services/aiSupport.ts.');
 
   await sendFromPortal(MAC(2), 'bakit ganito');
   const bot = await waitFor(() => botMessages(threadOf(MAC(2)).id)[0]);
 
-  assert.equal(bot.body, SAFE_FALLBACK_REPLY, 'the customer never sees the leak');
+  assert.ok(!bot.body.includes('.ts'), 'the customer never sees the leak');
+  assert.match(bot.body, /#[0-9]+/, 'they get a report number they can quote instead of silence');
+
   const thread = threadOf(MAC(2));
   assert.equal(thread.ai_state, 'paused');
-  assert.ok(thread.ai_paused_until, 'the hold stops the bot waking on the next message');
+  // The report, not a 30-minute timer, is what holds the conversation now: no
+  // deadline may hand it back to the troubleshooting prompt over the admin.
+  assert.equal(thread.ai_paused_until, null);
   assert.match(thread.ai_summary, /src|blocked/i);
   assert.ok(Number(thread.unread_admin) >= 1, 'staff is asked to look');
 
-  const audit = db.prepare('SELECT action, ok FROM support_actions WHERE thread_id = ?').all(thread.id);
-  assert.ok(audit.length >= 0);
+  const ticket = db.prepare(
+    "SELECT * FROM support_tickets WHERE thread_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+  ).get(thread.id);
+  assert.ok(ticket, 'the hand-off left a report behind');
+  assert.match(bot.body, new RegExp(`#${ticket.id}`));
 });
 
-test('asking for a person is handed over without asking the model', async () => {
+test('asking for a person opens a report and says its number, without asking the model', async () => {
   setModelAnswer('This answer must never be used.');
   const before = modelCalls;
 
   await sendFromPortal(MAC(3), 'pwede po ba makausap ang staff?');
   const bot = await waitFor(() => botMessages(threadOf(MAC(3)).id)[0]);
 
-  assert.match(bot.body, /staff/i);
+  assert.match(bot.body, /#[0-9]+/, 'the customer can quote a report number back to us');
   assert.equal(modelCalls, before, 'a human request never waits on the API');
   assert.equal(threadOf(MAC(3)).ai_state, 'paused');
 });
 
-test('a handover nobody answered comes back to the responder', async () => {
+test('an open report is never woken by the responder, however old the hold', async () => {
   const thread = threadOf(MAC(3));
-  assert.equal(thread.ai_state, 'paused', 'the previous test handed this chat over');
-  // What the shop actually hit: the 30 minutes passed and nobody replied from
-  // the panel, yet the chat stayed silent on every later message.
+  assert.equal(thread.ai_state, 'paused', 'the previous test opened a report');
+  const ticket = db.prepare(
+    "SELECT * FROM support_tickets WHERE thread_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+  ).get(thread.id);
+  assert.ok(ticket, 'the hand-off created the report');
+
+  // What the shop used to hit: the 30 minutes passed, nobody had answered yet,
+  // and the next message went back into the full troubleshooting prompt while
+  // it was still an admin's to answer.
   db.prepare("UPDATE chat_threads SET ai_paused_until = datetime('now', '-1 minute') WHERE id = ?").run(thread.id);
+  assert.equal(
+    Number(db.prepare(
+      `SELECT COUNT(*) AS n FROM chat_threads h
+       WHERE h.id = ? AND h.ai_state = 'paused'
+         AND (h.ai_paused_until IS NULL OR h.ai_paused_until <= datetime('now'))
+         AND h.last_message_at >= datetime('now', '-12 hours')
+         AND NOT EXISTS (SELECT 1 FROM support_tickets k
+                         WHERE k.thread_id = h.id AND k.status IN ('open', 'working', 'waiting_customer'))`,
+    ).get(thread.id).n),
+    0,
+    'the report is what holds the chat now, so it is not a candidate for a resume',
+  );
+
   setModelAnswer('Bumalik po ako. Tingnan natin ang koneksyon ninyo.');
+  const before = modelCalls;
+  const spoken = botMessages(thread.id).length;
 
-  await sendFromPortal(MAC(3), 'wala pa rin pong internet');
-  const answer = await waitFor(() => (botMessages(thread.id).length >= 2 ? botMessages(thread.id)[1] : null));
+  await sendFromPortal(MAC(3), 'anong update na po?');
+  const answer = await waitFor(() => (botMessages(thread.id).length > spoken ? botMessages(thread.id)[spoken] : null));
 
-  assert.match(answer.body, /Bumalik/);
-  assert.equal(threadOf(MAC(3)).ai_state, 'bot', 'the expired hold is cleared');
-  assert.equal(threadOf(MAC(3)).ai_paused_until, null);
+  assert.match(answer.body, new RegExp(`#${ticket.id}`), 'the report number is repeated, not a new troubleshooting round');
+  assert.equal(modelCalls, before, 'the model is not asked while a report is open');
+  assert.equal(threadOf(MAC(3)).ai_state, 'paused', 'the admin still owns the conversation');
 });
 
 test('a staff member who answered keeps the chat, however old the hold is', async () => {
@@ -291,7 +318,11 @@ test('a model that is down escalates quietly instead of inventing an answer', as
       return row && row.ai_state === 'paused' ? row : null;
     });
     assert.match(thread.ai_summary, /staff/i);
-    assert.equal(botMessages(thread.id).length, 0, 'silence is better than a false answer');
+    // Silence used to be the answer here. Now the customer gets a report number
+    // instead: still no invented help, but nothing is dropped either.
+    const bot = botMessages(thread.id);
+    assert.equal(bot.length, 1);
+    assert.match(bot[0].body, /#[0-9]+/);
   } finally {
     modelStatus = 200;
     setModelAnswer('Salamat po sa paghihintay.');

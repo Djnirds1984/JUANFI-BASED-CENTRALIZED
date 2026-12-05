@@ -1,6 +1,7 @@
 import { getDb } from '../database';
 import { mikroTikService } from './mikrotik';
 import { secondsToLimitUptime, mikrotikTimeToSeconds } from './deviceSessions';
+import { accountWindowEnded, hasLots, rebuildAccountTime } from './timeLots';
 
 /*
  * The panel's own "this device's session" operations, in one place.
@@ -31,7 +32,7 @@ export function resolvePortalIdentity(
 ): PortalIdentity | null {
   const filter = pausedOnly ? 'paused = 1' : 'disabled = 0';
   let acct = db.prepare(
-    `SELECT id, username, expiry_at, paused, paused_auto FROM hotspot_users WHERE router_id = ? AND username = ? AND ${filter}`,
+    `SELECT id, username, expiry_at, paused, paid_started_at, radius_profile_id FROM hotspot_users WHERE router_id = ? AND username = ? AND ${filter}`,
   ).get(routerId, macNoColons) as any;
   let username = macNoColons;
   if (!acct) {
@@ -43,7 +44,7 @@ export function resolvePortalIdentity(
     if (bound && bound.username) {
       username = String(bound.username).trim().toUpperCase();
       acct = db.prepare(
-        `SELECT id, username, expiry_at, paused, paused_auto FROM hotspot_users WHERE router_id = ? AND username = ? AND ${filter}`,
+        `SELECT id, username, expiry_at, paused, paid_started_at, radius_profile_id FROM hotspot_users WHERE router_id = ? AND username = ? AND ${filter}`,
       ).get(routerId, username) as any;
     }
   }
@@ -108,25 +109,46 @@ export async function resumePausedSession(params: { routerId: number; mac: strin
     return { ok: false, username: '', remainingSeconds: 0, error: 'no-paused-session' };
   }
 
+  // Lots are the hard stop: past a lot's Validity Period its leftover is
+  // spent, and resuming would hand back time the window already closed on.
+  if (accountWindowEnded(db, routerId, ident.acct)) {
+    return { ok: false, username: ident.username, remainingSeconds: 0, error: 'no-paused-session' };
+  }
+
   const remaining = pausedBalance(db, routerId, mac, ident.username);
   if (remaining <= 0) {
     return { ok: false, username: ident.username, remainingSeconds: 0, error: 'nothing-to-resume' };
   }
 
-  const expiryAt = new Date(Date.now() + remaining * 1000).toISOString().replace('T', ' ').slice(0, 19);
-  db.prepare(
-    `UPDATE hotspot_users SET disabled = 0, paused = 0, paused_auto = 0, expiry_at = ?, updated_at = datetime('now') WHERE id = ?`,
-  ).run(expiryAt, ident.acct.id);
+  // The ledger decides what is left when it exists: activate the next lot (the
+  // previous one may have been used up) and rebuild the wall clock from
+  // everything still owned. Accounts without lots keep the frozen balance.
+  let owned = remaining;
+  if (hasLots(db, routerId, ident.username)) {
+    db.prepare(
+      `UPDATE hotspot_users SET disabled = 0, paused = 0, paused_auto = 0, updated_at = datetime('now') WHERE id = ?`,
+    ).run(ident.acct.id);
+    const rebuilt = rebuildAccountTime(db, routerId, ident.username);
+    owned = rebuilt.remaining;
+    if (owned <= 0) {
+      return { ok: false, username: ident.username, remainingSeconds: 0, error: 'no-paused-session' };
+    }
+  } else {
+    const expiryAt = new Date(Date.now() + remaining * 1000).toISOString().replace('T', ' ').slice(0, 19);
+    db.prepare(
+      `UPDATE hotspot_users SET disabled = 0, paused = 0, paused_auto = 0, expiry_at = ?, updated_at = datetime('now') WHERE id = ?`,
+    ).run(expiryAt, ident.acct.id);
+  }
   db.prepare(
     `UPDATE device_sessions SET status = 'active', is_online = 0, remaining_seconds = ?, last_seen = datetime('now')
      WHERE router_id = ? AND (mac_address = ? OR (username <> '' AND UPPER(username) = ?))`,
-  ).run(remaining, routerId, mac, ident.username);
+  ).run(owned, routerId, mac, ident.username);
 
   let reset = false;
   if (mikroTikService.isConnected(routerId)) {
     try {
       await mikroTikService.resetHotspotUserCounters(routerId, ident.username);
-      await mikroTikService.setUserUptimeLimit(routerId, ident.username, secondsToLimitUptime(remaining));
+      await mikroTikService.setUserUptimeLimit(routerId, ident.username, secondsToLimitUptime(owned));
       reset = true;
     } catch (error: any) {
       // RADIUS still hands out the new expiry on the next login, so this is
@@ -135,8 +157,8 @@ export async function resumePausedSession(params: { routerId: number; mac: strin
     }
   }
 
-  console.log(`ai-resume: ${ident.username} on router ${routerId} restored ${remaining}s`);
-  return { ok: true, username: ident.username, remainingSeconds: remaining, reset };
+  console.log(`ai-resume: ${ident.username} on router ${routerId} restored ${owned}s`);
+  return { ok: true, username: ident.username, remainingSeconds: owned, reset };
 }
 
 /**
@@ -160,6 +182,21 @@ export async function resyncSession(params: { routerId: number; mac: string; use
     || macNoColons;
   if (!username) {
     return { ok: false, username: '', remainingSeconds: 0, error: 'unknown-device' };
+  }
+
+  // An account whose paid time already ran out owns nothing: the stored
+  // balance belongs to a pause, and a non-paused expired account only got this
+  // far because the router still had leftover local uptime. Re-arming it would
+  // hand back time the panel already spent - the same defect the portal's
+  // PAUSE and RESUME now refuse.
+  if (accountWindowEnded(db, routerId, ident ? ident.acct : null)) {
+    return { ok: false, username, remainingSeconds: 0, error: 'no-paid-time' };
+  }
+  if (ident && ident.acct && !ident.acct.paused && ident.acct.expiry_at) {
+    const ms = new Date(String(ident.acct.expiry_at).replace(' ', 'T') + 'Z').getTime();
+    if (Number.isFinite(ms) && ms <= Date.now()) {
+      return { ok: false, username, remainingSeconds: 0, error: 'no-paid-time' };
+    }
   }
 
   // Paid balance: the account's wall clock first, then the stored session row.
